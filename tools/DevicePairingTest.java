@@ -55,12 +55,31 @@ public final class DevicePairingTest {
             byte[] combined=new byte[nonce.length+sealed.length];System.arraycopy(nonce,0,combined,0,12);
             System.arraycopy(sealed,0,combined,12,sealed.length);
             String opaque=Base64.getEncoder().encodeToString(combined);
-            require(phone.open(opaque).equals(payload),"Device decrypts approved authenticated pairing envelope");
-            combined[15]^=1;boolean rejected=false;
-            try{phone.open(Base64.getEncoder().encodeToString(combined));}catch(Exception e){rejected=true;}
+            byte[] tampered=combined.clone();tampered[15]^=1;boolean rejected=false;
+            try{phone.open(Base64.getEncoder().encodeToString(tampered));}catch(Exception e){rejected=true;}
             require(rejected,"Tampered encrypted pairing envelope rejected");
+            require(phone.open(opaque).equals(payload),"Device decrypts approved authenticated pairing envelope");
+            boolean reusedOpen=false;try{phone.open(opaque);}catch(Exception e){reusedOpen=true;}
+            require(reusedOpen,"Joiner refuses reusing a completed pairing session");
             Arrays.fill(shared,(byte)0);Arrays.fill(aes,(byte)0);Arrays.fill(sasKey,(byte)0);
-            Arrays.fill(sealed,(byte)0);Arrays.fill(combined,(byte)0);
+            Arrays.fill(sealed,(byte)0);Arrays.fill(combined,(byte)0);Arrays.fill(tampered,(byte)0);
+        }
+        // Any-to-any pairing: Android phone acting as approver (create/invitation/seal) for another PC or phone (forJoin/open)
+        try(DevicePairing approver=DevicePairing.create();
+            DevicePairing joiner=DevicePairing.forJoin(approver.sessionId,approver.expiresUnix,approver.publicKey)){
+            String inv=approver.invitation();
+            require(inv.startsWith(DevicePairing.PREFIX)&&!inv.contains("BVCLOUD1:"),"Android approver invitation contains only temporary public session");
+            try(DevicePairing scanned=new DevicePairing(inv)){
+                require(scanned.sessionId.equals(approver.sessionId)&&scanned.initiatorKey.equals(approver.publicKey),"Android approver QR invitation roundtrips");
+            }
+            String hostSas=approver.securityCode(joiner.publicKey),joinSas=joiner.securityCode();
+            require(hostSas.length()==6&&hostSas.equals(joinSas),"Approver and joiner compute identical six-digit SAS without QR");
+            String payload="BVCLOUD1:"+Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[192]);
+            String sealed=approver.seal(payload,joiner.publicKey);
+            require(!sealed.contains("BVCLOUD1:"),"Approver encrypts pairing payload end-to-end");
+            boolean doubleSeal=false;try{approver.seal(payload,joiner.publicKey);}catch(Exception e){doubleSeal=true;}
+            require(doubleSeal,"Approver refuses sealing a pairing session twice");
+            require(joiner.open(sealed).equals(payload),"Joiner decrypts payload approved by Android phone");
         }
         JSONObject stale=new JSONObject().put("version",2).put("sessionId",UUID.randomUUID().toString())
             .put("expiresUnix",System.currentTimeMillis()/1000-60).put("publicKey",issuer);
@@ -69,6 +88,6 @@ public final class DevicePairingTest {
             stale.toString().getBytes(StandardCharsets.UTF_8)))){}
         catch(Exception e){expired=true;}
         require(expired,"Expired invitation rejected");
-        System.out.println("PASS temporary public-only QR, ECDH SAS, AES-GCM authenticated response, tampering and expiry");
+        System.out.println("PASS temporary public-only QR, any-to-any approver/joiner ECDH SAS, AES-GCM authenticated response, single-use, tampering and expiry");
     }
 }

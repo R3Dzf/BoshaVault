@@ -287,7 +287,7 @@ internal static class CloudSyncDialog
             var email = d.Field("Cloud account email", "", 320);
             var password = d.Secret("Cloud account password (separate from your master passphrase)");
             var confirmation = d.Secret("Email confirmation code (only for new accounts)"); confirmation.MaxLength = 10;
-            d.Label("• First device: create & confirm your account, then choose Start a new cloud vault.\n• Second Windows PC with the same vault: open Add new device on your first PC, then choose Join via another PC below.");
+            d.Label("• First device: create & confirm your account, then choose Start a new cloud vault.\n• Joining an existing vault: open Add new device on ANY connected PC or phone, then choose Join via another device below.");
             d.Body.Children.Add(status);
             Action("Create cloud account", async () =>
             {
@@ -310,7 +310,7 @@ internal static class CloudSyncDialog
             var legacyPanel = new StackPanel { Margin = new Thickness(0, 4, 0, 8) };
             legacyPanel.Children.Add(new TextBlock
             {
-                Text = "Only needed if your other connected PC is offline. Paste its BVCLOUD1: recovery code below:",
+                Text = "Only needed if your other connected devices are offline. Paste your BVCLOUD1: recovery code below:",
                 TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 4)
             });
             legacyPanel.Children.Add(legacyJoin);
@@ -334,10 +334,10 @@ internal static class CloudSyncDialog
             legacyPanel.Children.Add(legacyButton);
             d.Body.Children.Add(new Expander
             {
-                Header = "Other PC is offline? Join with legacy recovery code",
+                Header = "Other devices offline? Join with legacy recovery code",
                 Content = legacyPanel, IsExpanded = false, Margin = new Thickness(0, 8, 0, 8)
             });
-            Action("Join via another PC · easy approval", async () =>
+            Action("Join via another PC or phone · easy approval", async () =>
             {
                 string secret = password.Password; password.Clear();
                 string addr = email.Text.Trim();

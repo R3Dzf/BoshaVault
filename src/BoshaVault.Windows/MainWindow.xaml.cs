@@ -367,9 +367,9 @@ public partial class MainWindow : Window
     {
         if (busy) return;
         if (File.Exists(vaultPath)) { LockError.Text = "Unlock this vault and connect it from Sync. A local vault already exists."; return; }
-        var d = new FormDialog(this, "Connect to another PC or cloud", 520);
-        d.Label("Use the same Lockvyn cloud account on multiple Windows PCs at the same time.");
-        d.Label("Easy setup: open Sync & Devices → Add new device on your other PC, then sign in below — no recovery code needed.");
+        var d = new FormDialog(this, "Connect to another device or cloud", 520);
+        d.Label("Use the same Lockvyn cloud account on all of your Windows PCs and Android phones at the same time.");
+        d.Label("Easy setup: open Sync & Devices → Add new device on ANY connected PC or phone, then sign in below — no recovery code needed.");
         var email = d.Field("Cloud account email", "", 320);
         var account = d.Secret("Cloud account password");
         var master = d.Secret("Vault master passphrase (optional now — or enter after approval)");
@@ -377,7 +377,7 @@ public partial class MainWindow : Window
         var legacyPanel = new StackPanel { Margin = new Thickness(0, 4, 0, 8) };
         legacyPanel.Children.Add(new TextBlock
         {
-            Text = "If your other PC is offline, paste your BVCLOUD1: recovery code here and enter your vault master passphrase above:",
+            Text = "If none of your other devices are online, paste your BVCLOUD1: recovery code here and enter your vault master passphrase above:",
             TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 4)
         });
         legacyPanel.Children.Add(legacyCode);
@@ -458,7 +458,7 @@ public partial class MainWindow : Window
                 }
                 else
                 {
-                    status.Text = "Waiting for approval from your other PC…";
+                    status.Text = "Waiting for approval from your other PC or phone…";
                     var joined = DeviceJoinWindow.Show(d, http, signed, Guid.Empty,
                         () => stamp == generation && d.IsVisible && !File.Exists(vaultPath), cancellation.Token);
                     if (joined == null) throw new OperationCanceledException();
@@ -477,11 +477,11 @@ public partial class MainWindow : Window
         legacyPanel.Children.Add(legacyButton);
         d.Body.Children.Add(new Expander
         {
-            Header = "Other PC is offline? Use legacy recovery code",
+            Header = "Other devices offline? Use legacy recovery code",
             Content = legacyPanel, IsExpanded = false, Margin = new Thickness(0, 8, 0, 8)
         });
         d.Body.Children.Add(status);
-        d.Action("Connect via my other PC", async () => await RunFlow(false), true);
+        d.Action("Connect via my other PC or phone", async () => await RunFlow(false), true);
         d.Action("Cancel", d.Close);
         d.Closed += (_, _) => { cancellation.Cancel(); legacyCode.Clear(); account.Clear(); master.Clear(); };
         d.ShowDialog();

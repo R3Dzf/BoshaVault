@@ -25,17 +25,128 @@ final class CloudClient implements AutoCloseable {
     private void check()throws Exception{if(persistingRefresh)return;if(cancelled)throw new IOException("Cloud operation cancelled.");guard.check();}
     private byte[] request(String method,String path,JSONObject body,String access,int limit)throws Exception{
         check();HttpsURLConnection conn=(HttpsURLConnection)new URL(URL+path).openConnection();connection=conn;
-        conn.setInstanceFollowRedirects(false);conn.setConnectTimeout(15000);conn.setReadTimeout(30000);conn.setRequestMethod(method);conn.setRequestProperty("apikey",PUBLIC_KEY);
+        conn.setInstanceFollowRedirects(false);conn.setConnectTimeout(15000);conn.setReadTimeout(30000);
+        try{conn.setRequestMethod(method);}
+        catch(ProtocolException unsupported){
+            conn.disconnect();connection=null;
+            if("PATCH".equals(method))return patchOverTls(path,body,access,limit);
+            throw unsupported;
+        }
+        conn.setRequestProperty("apikey",PUBLIC_KEY);
         if(access!=null)conn.setRequestProperty("Authorization","Bearer "+access);
         byte[] payload=null;
         try{
-            if(body!=null){conn.setDoOutput(true);conn.setRequestProperty("Content-Type","application/json");conn.setRequestProperty("Prefer",path.startsWith("rest/v1/rpc/lockvyn_pairing_")?"return=representation":"resolution=merge-duplicates,return=minimal");payload=body.toString().getBytes(StandardCharsets.UTF_8);conn.setFixedLengthStreamingMode(payload.length);try(OutputStream out=conn.getOutputStream()){out.write(payload);}}
+            if(body!=null){
+                conn.setDoOutput(true);conn.setRequestProperty("Content-Type","application/json");
+                boolean returnRep=path.startsWith("rest/v1/rpc/lockvyn_pairing_")||path.startsWith("rest/v1/device_pairing_sessions");
+                conn.setRequestProperty("Prefer",returnRep?"return=representation":"resolution=merge-duplicates,return=minimal");
+                payload=body.toString().getBytes(StandardCharsets.UTF_8);conn.setFixedLengthStreamingMode(payload.length);
+                try(OutputStream out=conn.getOutputStream()){out.write(payload);}
+            }
             int status=conn.getResponseCode();check();if(status<200||status>=300){String code=errorCode(conn);throw new Exception(CloudAuth.error(status,path,code));}
             if(conn.getContentLengthLong()>limit)throw new Exception("Cloud response exceeds its size limit.");
             try(InputStream in=conn.getInputStream();ByteArrayOutputStream out=new ByteArrayOutputStream()){
                 byte[] chunk=new byte[8192];int read;try{while((read=in.read(chunk))!=-1){check();if(out.size()+read>limit)throw new Exception("Cloud response exceeds its size limit.");out.write(chunk,0,read);}return out.toByteArray();}finally{Arrays.fill(chunk,(byte)0);}
             }
         }finally{if(payload!=null)Arrays.fill(payload,(byte)0);conn.disconnect();connection=null;}
+    }
+    /** Fallback HTTP/1.1 PATCH over verified system TLS if a runtime's HttpURLConnection rejects PATCH. */
+    private byte[] patchOverTls(String path,JSONObject body,String access,int limit)throws Exception{
+        check();
+        URL target=new URL(URL+path);
+        String host=target.getHost();
+        int port=target.getPort()>0?target.getPort():443;
+        byte[] payload=body==null?new byte[0]:body.toString().getBytes(StandardCharsets.UTF_8);
+        javax.net.ssl.SSLSocket socket=null;
+        try{
+            javax.net.ssl.SSLSocketFactory factory=(javax.net.ssl.SSLSocketFactory)javax.net.ssl.SSLSocketFactory.getDefault();
+            socket=(javax.net.ssl.SSLSocket)factory.createSocket();
+            socket.connect(new InetSocketAddress(host,port),15000);
+            socket.setSoTimeout(30000);
+            javax.net.ssl.SSLParameters params=socket.getSSLParameters();
+            params.setServerNames(Collections.singletonList(new javax.net.ssl.SNIHostName(host)));
+            socket.setSSLParameters(params);
+            socket.startHandshake();
+            if(!HttpsURLConnection.getDefaultHostnameVerifier().verify(host,socket.getSession()))
+                throw new IOException("TLS hostname verification failed.");
+            StringBuilder headers=new StringBuilder();
+            headers.append("PATCH /").append(path).append(" HTTP/1.1\r\n")
+                .append("Host: ").append(host).append("\r\n")
+                .append("apikey: ").append(PUBLIC_KEY).append("\r\n")
+                .append("Content-Type: application/json\r\n")
+                .append("Prefer: return=representation\r\n")
+                .append("Accept-Encoding: identity\r\n")
+                .append("Connection: close\r\n")
+                .append("Content-Length: ").append(payload.length).append("\r\n");
+            if(access!=null)headers.append("Authorization: Bearer ").append(access).append("\r\n");
+            headers.append("\r\n");
+            OutputStream out=socket.getOutputStream();
+            out.write(headers.toString().getBytes(StandardCharsets.US_ASCII));
+            out.write(payload);out.flush();
+            BufferedInputStream in=new BufferedInputStream(socket.getInputStream());
+            String statusLine=readHeaderLine(in);
+            if(statusLine==null||!statusLine.startsWith("HTTP/1."))throw new IOException("Invalid HTTP response.");
+            String[] parts=statusLine.split(" ");
+            if(parts.length<2)throw new IOException("Invalid HTTP status.");
+            int status=Integer.parseInt(parts[1]);
+            boolean chunked=false;int contentLen=-1;
+            String line;
+            while((line=readHeaderLine(in))!=null&&!line.isEmpty()){
+                int colon=line.indexOf(':');if(colon<=0)continue;
+                String name=line.substring(0,colon).trim().toLowerCase(Locale.ROOT);
+                String val=line.substring(colon+1).trim().toLowerCase(Locale.ROOT);
+                if(name.equals("transfer-encoding")&&val.contains("chunked"))chunked=true;
+                if(name.equals("content-length"))contentLen=Integer.parseInt(val);
+            }
+            if(contentLen>limit)throw new Exception("Cloud response exceeds its size limit.");
+            byte[] responseBytes=chunked?readChunked(in,limit):readFixed(in,contentLen,limit);
+            if(status<200||status>=300){
+                String code="";
+                try{JSONObject err=StrictJson.object(new String(responseBytes,StandardCharsets.UTF_8));code=err.optString("error_code",err.optString("code",""));}catch(Exception ignored){}
+                Arrays.fill(responseBytes,(byte)0);
+                throw new Exception(CloudAuth.error(status,path,code));
+            }
+            return responseBytes;
+        }finally{
+            Arrays.fill(payload,(byte)0);
+            if(socket!=null)try{socket.close();}catch(Exception ignored){}
+        }
+    }
+    private static String readHeaderLine(InputStream in)throws IOException{
+        ByteArrayOutputStream buf=new ByteArrayOutputStream();int prev=0,b;
+        while((b=in.read())!=-1){
+            if(b=='\n'&&prev=='\r')return new String(buf.toByteArray(),0,Math.max(0,buf.size()-1),StandardCharsets.US_ASCII);
+            if(buf.size()>4096)throw new IOException("Header line too long.");
+            buf.write(b);prev=b;
+        }
+        return buf.size()==0?null:new String(buf.toByteArray(),StandardCharsets.US_ASCII);
+    }
+    private static byte[] readFixed(InputStream in,int contentLen,int limit)throws Exception{
+        ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] chunk=new byte[4096];int read;
+        try{
+            while((read=in.read(chunk))!=-1){
+                if(out.size()+read>limit)throw new Exception("Cloud response exceeds its size limit.");
+                out.write(chunk,0,read);
+                if(contentLen>=0&&out.size()>=contentLen)break;
+            }
+            return out.toByteArray();
+        }finally{Arrays.fill(chunk,(byte)0);}
+    }
+    private static byte[] readChunked(InputStream in,int limit)throws Exception{
+        ByteArrayOutputStream out=new ByteArrayOutputStream();
+        while(true){
+            String lenLine=readHeaderLine(in);if(lenLine==null)break;
+            int semi=lenLine.indexOf(';');if(semi>=0)lenLine=lenLine.substring(0,semi);
+            int size=Integer.parseInt(lenLine.trim(),16);if(size==0)break;
+            if(size<0||out.size()+size>limit)throw new Exception("Cloud response exceeds its size limit.");
+            byte[] part=new byte[size];int off=0;
+            try{
+                while(off<size){int n=in.read(part,off,size-off);if(n<0)throw new IOException("Unexpected EOF.");off+=n;}
+                out.write(part);
+            }finally{Arrays.fill(part,(byte)0);}
+            readHeaderLine(in);
+        }
+        return out.toByteArray();
     }
     private static String errorCode(HttpsURLConnection conn){
         byte[] bytes=null;try(InputStream in=conn.getErrorStream();ByteArrayOutputStream out=new ByteArrayOutputStream()){
@@ -219,8 +330,10 @@ final class CloudClient implements AutoCloseable {
         return "transport";
     }
     private static String stamp(SortedMap<String,String> rows)throws Exception{StringBuilder joined=new StringBuilder();for(Map.Entry<String,String> row:rows.entrySet()){if(joined.length()>0)joined.append('\n');joined.append(row.getKey()).append(':').append(row.getValue());}return hex(VaultEngine.sha(joined.toString().getBytes(StandardCharsets.UTF_8)));}
-    byte[] firstSnapshot(JSONObject pairing,CloudAuth.Session session)throws Exception{
-        String slot=pairing.getString("vaultSlot");byte[] key=CloudSnapshot.parseKey(pairing.getString("recoveryKey")),response=null;
+    List<byte[]> firstSnapshots(JSONObject pairing,CloudAuth.Session session)throws Exception{
+        String slot=pairing.getString("vaultSlot"),expectedVaultId=pairing.getString("vaultId");
+        byte[] key=CloudSnapshot.parseKey(pairing.getString("recoveryKey")),response=null;
+        List<byte[]> snapshots=new ArrayList<>();
         try{
             response=request("POST","rest/v1/rpc/lockvyn_cloud_sync_status",new JSONObject(),session.access,8192);
             JSONObject syncStatus=StrictJson.object(new String(response,StandardCharsets.UTF_8));
@@ -230,24 +343,73 @@ final class CloudClient implements AutoCloseable {
             response=request("GET","rest/v1/opaque_device_snapshots?select=device_slot,ciphertext_base64,ciphertext_sha256&vault_slot=eq."+slot+"&order=updated_at.desc&limit=64",null,session.access,16000000);
             JSONArray rows=StrictJson.array(new String(response,StandardCharsets.UTF_8));if(rows.length()==0)throw new Exception("No cloud backup yet. Sync the first device before joining.");
             if(rows.length()>64)throw new Exception("Too many cloud devices.");
-            JSONObject row=rows.getJSONObject(0);String id=row.getString("device_slot"),hash=row.getString("ciphertext_sha256"),encoded=row.getString("ciphertext_base64");
-            if(!VaultEngine.id(id)||!hash.matches("[0-9a-f]{64}")||encoded.length()>2800000)throw new Exception("Invalid cloud backup metadata.");
-            byte[] blob=Base64.getDecoder().decode(encoded);
-            try{
-                if(blob.length>CloudSnapshot.MAX_INNER+29||!hex(VaultEngine.sha(blob)).equals(hash))throw new Exception("Cloud backup checksum failed.");
-                byte[] inner=CloudSnapshot.open(blob,key,slot,id);
-                if(!VaultEngine.parse(inner).getString("vaultId").equals(pairing.getString("vaultId"))){Arrays.fill(inner,(byte)0);throw new Exception("Cloud vault identity does not match the connection code.");}
-                return inner;
-            }finally{Arrays.fill(blob,(byte)0);}
+            Long expectedEpoch=null;
+            for(int i=0;i<rows.length();i++){
+                JSONObject row=rows.getJSONObject(i);String id=row.getString("device_slot"),hash=row.getString("ciphertext_sha256"),encoded=row.getString("ciphertext_base64");
+                if(!VaultEngine.id(id)||!hash.matches("[0-9a-f]{64}")||encoded.length()>2800000)throw new Exception("Invalid cloud backup metadata.");
+                byte[] blob=Base64.getDecoder().decode(encoded);
+                try{
+                    if(blob.length>CloudSnapshot.MAX_INNER+29||!hex(VaultEngine.sha(blob)).equals(hash))throw new Exception("Cloud backup checksum failed.");
+                    byte[] inner=CloudSnapshot.open(blob,key,slot,id);
+                    snapshots.add(inner);
+                    JSONObject env=VaultEngine.parse(inner);
+                    if(!env.getString("vaultId").equals(expectedVaultId))throw new Exception("Cloud vault identity does not match the pairing code.");
+                    long rowEpoch=env.getLong("keyEpoch");
+                    if(expectedEpoch==null)expectedEpoch=rowEpoch;
+                    else if(expectedEpoch!=rowEpoch)throw new Exception("Cloud snapshots have mismatched key epochs. Reconcile your devices before joining.");
+                }finally{Arrays.fill(blob,(byte)0);}
+            }
+            return snapshots;
+        }catch(Exception failed){
+            for(byte[] inner:snapshots)Arrays.fill(inner,(byte)0);
+            throw failed;
         }finally{Arrays.fill(key,(byte)0);if(response!=null)Arrays.fill(response,(byte)0);}
     }
     /** Ephemeral device pairing transport. Uses the signed-in account and server RLS;
      * only public keys and ciphertext ever pass through Supabase. */
+    void pairingCreate(DevicePairing host,CloudAuth.Session signed)throws Exception{
+        JSONObject payload=new JSONObject()
+            .put("session_id",host.sessionId)
+            .put("owner_id",signed.owner)
+            .put("initiator_public_key",host.publicKey)
+            .put("state","waiting");
+        byte[] body=request("POST","rest/v1/device_pairing_sessions?select=session_id,owner_id,initiator_public_key,joiner_public_key,sealed_pairing,state,expires_at",payload,signed.access,8192);
+        try{
+            JSONArray rows=StrictJson.array(new String(body,StandardCharsets.UTF_8));
+            if(rows.length()!=1)throw new Exception("Device pairing session could not be created.");
+            JSONObject row=rows.getJSONObject(0);
+            if(!row.getString("owner_id").equals(signed.owner)||
+               !row.getString("session_id").equals(host.sessionId)||
+               !row.getString("initiator_public_key").equals(host.publicKey)||
+               !row.getString("state").equals("waiting"))
+                throw new Exception("Device pairing relay returned an unexpected session.");
+        }finally{Arrays.fill(body,(byte)0);}
+    }
+    List<JSONObject> pairingListWaiting(CloudAuth.Session signed)throws Exception{
+        byte[] body=request("GET","rest/v1/device_pairing_sessions?select=*&state=eq.waiting&order=created_at.desc&limit=5",null,signed.access,8192);
+        try{
+            JSONArray rows=StrictJson.array(new String(body,StandardCharsets.UTF_8));
+            if(rows.length()>5)throw new Exception("Invalid pairing relay response.");
+            List<JSONObject> waiting=new ArrayList<>();
+            long now=System.currentTimeMillis();
+            for(int i=0;i<rows.length();i++){
+                JSONObject row=rows.getJSONObject(i);
+                String sid=row.optString("session_id"),ownerId=row.optString("owner_id"),
+                    initKey=row.optString("initiator_public_key"),state=row.optString("state");
+                if(!VaultEngine.id(sid)||!ownerId.equals(signed.owner)||!state.equals("waiting")||
+                   !row.isNull("joiner_public_key")||!row.isNull("sealed_pairing"))continue;
+                if(Instant.parse(row.getString("expires_at")).toEpochMilli()<=now)continue;
+                DevicePairing.parseKey(initKey);
+                waiting.add(row);
+            }
+            return waiting;
+        }finally{Arrays.fill(body,(byte)0);}
+    }
     JSONObject pairingRead(DevicePairing session,CloudAuth.Session signed)throws Exception{
         byte[] body=request("GET","rest/v1/device_pairing_sessions?select=*&session_id=eq."+session.sessionId+"&limit=1",null,signed.access,8192);
         try{
             JSONArray rows=StrictJson.array(new String(body,StandardCharsets.UTF_8));
-            if(rows.length()!=1)throw new Exception("This QR expired or was cancelled on the computer.");
+            if(rows.length()!=1)throw new Exception("This pairing session expired or was cancelled.");
             JSONObject row=rows.getJSONObject(0);
             if(!row.getString("owner_id").equals(signed.owner)||
                !row.getString("initiator_public_key").equals(session.initiatorKey)||
@@ -257,17 +419,37 @@ final class CloudClient implements AutoCloseable {
             return row;
         }finally{Arrays.fill(body,(byte)0);}
     }
+    void pairingApprove(DevicePairing host,CloudAuth.Session signed,String recipientPublicKey,String sealedPayload)throws Exception{
+        JSONObject body=new JSONObject().put("state","approved").put("sealed_pairing",sealedPayload);
+        byte[] response=request("PATCH","rest/v1/device_pairing_sessions?session_id=eq."+host.sessionId+"&state=eq.requested&select=*",body,signed.access,8192);
+        try{
+            JSONArray rows=StrictJson.array(new String(response,StandardCharsets.UTF_8));
+            if(rows.length()!=1)throw new Exception("Pairing was changed or expired before approval. Start over.");
+            JSONObject row=rows.getJSONObject(0);
+            if(!row.getString("owner_id").equals(signed.owner)||
+               !row.getString("session_id").equals(host.sessionId)||
+               !row.getString("initiator_public_key").equals(host.publicKey)||
+               !row.getString("joiner_public_key").equals(recipientPublicKey)||
+               !row.getString("sealed_pairing").equals(sealedPayload)||
+               !row.getString("state").equals("approved"))
+                throw new Exception("Pairing was changed before approval. Start over.");
+        }finally{Arrays.fill(response,(byte)0);}
+    }
+    void pairingCancel(String sessionId,CloudAuth.Session signed)throws Exception{
+        byte[] response=request("DELETE","rest/v1/device_pairing_sessions?session_id=eq."+sessionId,null,signed.access,8192);
+        Arrays.fill(response,(byte)0);
+    }
     void pairingRequest(DevicePairing session,CloudAuth.Session signed)throws Exception{
         JSONObject row=pairingRead(session,signed);
-        if(!row.getString("state").equals("waiting"))throw new Exception("That pairing QR has already been used.");
+        if(!row.getString("state").equals("waiting"))throw new Exception("That pairing session has already been used.");
         byte[] response=request("POST","rest/v1/rpc/lockvyn_pairing_request",
             new JSONObject().put("p_session_id",session.sessionId).put("p_joiner_public_key",session.publicKey),signed.access,8192);
         try{if(!new String(response,StandardCharsets.UTF_8).trim().equals("true"))
-            throw new Exception("This QR is already used or expired. Open Add device on Windows again.");}
+            throw new Exception("This pairing session is already used or expired. Open Add new device again.");}
         finally{Arrays.fill(response,(byte)0);}
         JSONObject requested=pairingRead(session,signed);
         if(!requested.getString("state").equals("requested")||!requested.getString("joiner_public_key").equals(session.publicKey))
-            throw new Exception("Another phone requested this QR. Start a new pairing.");
+            throw new Exception("Another device requested this pairing session. Start a new pairing.");
     }
     String pairingSealed(DevicePairing session,CloudAuth.Session signed)throws Exception{
         JSONObject row=pairingRead(session,signed);
@@ -283,7 +465,7 @@ final class CloudClient implements AutoCloseable {
         byte[] response=request("POST","rest/v1/rpc/lockvyn_pairing_complete",
             new JSONObject().put("p_session_id",session.sessionId).put("p_joiner_public_key",session.publicKey),signed.access,8192);
         try{if(!new String(response,StandardCharsets.UTF_8).trim().equals("true"))
-            throw new Exception("Pairing approval expired or did not match this phone.");}
+            throw new Exception("Pairing approval expired or did not match this device.");}
         finally{Arrays.fill(response,(byte)0);}
         if(!pairingRead(session,signed).getString("state").equals("completed"))
             throw new Exception("The pairing acknowledgement was not accepted.");

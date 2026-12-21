@@ -21,16 +21,16 @@ internal static class DeviceJoinWindow
     {
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(outer);
         var relay = new DevicePairingTransport(http, signedIn.AccessToken);
-        var d = new FormDialog(owner, "Connect to your other PC", 500);
-        d.Label("1. On your already connected PC, open Sync & Devices → Add new device.");
-        d.Label("2. Click Find waiting PC below. No QR scan or recovery key copy is needed.");
-        d.Label("3. Compare the six digits shown on both screens, then click Approve on your other PC.");
+        var d = new FormDialog(owner, "Connect to another device", 500);
+        d.Label("1. On ANY already connected PC or Android phone, open Sync & Devices → Add new device.");
+        d.Label("2. Click Find waiting device below. No QR scan or recovery key copy is needed.");
+        d.Label("3. Compare the six digits shown on both screens, then tap Approve on your other device.");
 
         var manualCode = new TextBox { MaxLength = 1024, Margin = new Thickness(0, 6, 0, 6) };
         var manualPanel = new StackPanel { Margin = new Thickness(0, 4, 0, 8) };
         manualPanel.Children.Add(new TextBlock
         {
-            Text = "Optional: paste a temporary BVPAIR2: code from your other PC if more than one pairing window is open.",
+            Text = "Optional: paste a temporary BVPAIR2: code from your other PC or phone if more than one pairing window is open.",
             TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 4)
         });
         manualPanel.Children.Add(manualCode);
@@ -49,7 +49,7 @@ internal static class DeviceJoinWindow
         var status = new TextBlock
         {
             TextWrapping = TextWrapping.Wrap,
-            Text = "Ready. Open Add new device on your other PC, then click Find waiting PC.",
+            Text = "Ready. Open Add new device on your other PC or phone, then click Find waiting device.",
             Margin = new Thickness(0, 4, 0, 10)
         };
         d.Body.Children.Add(status);
@@ -78,7 +78,7 @@ internal static class DeviceJoinWindow
                 CleanupJoiner();
                 sas.Text = "••• •••";
                 if (connectButton != null) connectButton.IsEnabled = true;
-                status.Text = "Pairing window expired. Open Add new device on your other PC and try again.";
+                status.Text = "Pairing window expired. Open Add new device on your other PC or phone and try again.";
                 return;
             }
             polling = true;
@@ -87,9 +87,9 @@ internal static class DeviceJoinWindow
                 var row = await relay.Read(joiner.SessionId, cancel.Token);
                 if (closed || joiner == null) return;
                 if (row == null || row.OwnerId != signedIn.OwnerId || row.InitiatorKey != initiatorKey)
-                    throw new VaultException("Pairing was cancelled or expired on your other PC.");
+                    throw new VaultException("Pairing was cancelled or expired on your other device.");
                 if (row.State == "cancelled")
-                    throw new VaultException("Pairing was cancelled on your other PC.");
+                    throw new VaultException("Pairing was cancelled on your other device.");
                 if (row.State == "approved")
                 {
                     if (row.JoinerKey != joiner.PublicKey || string.IsNullOrEmpty(row.Ciphertext))
@@ -122,7 +122,7 @@ internal static class DeviceJoinWindow
             finally { polling = false; }
         };
 
-        connectButton = d.Action("Find waiting PC", async () =>
+        connectButton = d.Action("Find waiting device", async () =>
         {
             if (busy || closed) return;
             busy = true;
@@ -142,16 +142,16 @@ internal static class DeviceJoinWindow
                     (sessionId, expiry, hostKey) = DevicePairing.ParseInvitation(pasted);
                     var row = await relay.Read(sessionId, cancel.Token);
                     if (row == null || row.OwnerId != signedIn.OwnerId || row.InitiatorKey != hostKey || row.State != "waiting")
-                        throw new VaultException("That pairing session is no longer waiting. Start Add new device again on your other PC.");
+                        throw new VaultException("That pairing session is no longer waiting. Start Add new device again on your other PC or phone.");
                 }
                 else
                 {
-                    status.Text = "Looking for your waiting PC…";
+                    status.Text = "Looking for your waiting PC or phone…";
                     var waiting = await relay.ListWaiting(signedIn.OwnerId, cancel.Token);
                     if (waiting.Count == 0)
-                        throw new VaultException("No waiting PC found. On your other PC open Sync & Devices → Add new device, then click Find waiting PC again.");
+                        throw new VaultException("No waiting device found. On your other PC or phone open Sync & Devices → Add new device, then click Find waiting device again.");
                     if (waiting.Count > 1)
-                        throw new VaultException("More than one Add device window is open on your account. Close the extra one or paste its temporary pairing code above.");
+                        throw new VaultException("More than one Add new device window is open on your account. Close the extra one or paste its temporary pairing code above.");
                     var chosen = waiting[0];
                     sessionId = chosen.SessionId;
                     expiry = chosen.Expires;
@@ -165,7 +165,7 @@ internal static class DeviceJoinWindow
                 string digits = joiner.SecurityCode(hostKey, hostKey);
                 sas.Text = $"{digits[..3]} {digits[3..]}";
                 manualCode.Clear();
-                status.Text = "Compare these six digits with your other PC, then click Approve there. Waiting…";
+                status.Text = "Compare these six digits with your other PC or phone, then tap Approve there. Waiting…";
                 timer.Start();
             }
             catch (OperationCanceledException)
