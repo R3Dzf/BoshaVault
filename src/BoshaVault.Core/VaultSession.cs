@@ -259,6 +259,92 @@ public sealed class VaultSession : IDisposable
         }
         finally { foreach (string file in new[] { staged, staged + ".lock", staged + ".previous" }) if (File.Exists(file)) File.Delete(file); }
     }
+
+    public sealed record SwitchResult(VaultSession Session, int ImportedEntries, string BackupPath);
+
+    /// <summary>
+    /// Safely unifies a split local vault into the account's primary cloud vault:
+    /// backs up the previous local file, merges all target cloud snapshots, optionally
+    /// imports any unique active logins from the old local vault without duplicates,
+    /// and atomically replaces the vault file only after full verification.
+    /// </summary>
+    public static async Task<SwitchResult> SwitchToUnifiedCloudVaultAsync(
+        string path, VaultSession currentSession, IReadOnlyList<byte[]> targetSnapshots,
+        string targetPassword, string deviceId, bool importCurrentLogins = true)
+    {
+        if (targetSnapshots == null || targetSnapshots.Count is 0 or > 64)
+            throw new VaultException("No valid cloud snapshots were provided.");
+        byte[] oldEncrypted = currentSession.ExportEncrypted();
+        var oldEntries = importCurrentLogins
+            ? currentSession.Data.Entries.Where(e => !e.Deleted && !e.Purged).Select(e => e.Clone()).ToList()
+            : [];
+        var oldFolders = importCurrentLogins ? currentSession.Data.Folders.ToList() : [];
+        string staged = path + "." + Guid.NewGuid().ToString("N") + ".unify";
+        Directory.CreateDirectory(System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(path))!);
+        try
+        {
+            AtomicWrite(staged, targetSnapshots[0], null, false);
+            int imported = 0;
+            byte[] verified;
+            using (var target = await Open(staged, targetPassword, deviceId))
+            {
+                var candidate = target.CloneData(); candidate.TrustedApps.Clear();
+                target.Commit(candidate, false);
+                if (targetSnapshots.Count > 1)
+                    target.MergeCloudSnapshots(targetSnapshots.Skip(1).ToList());
+                if (importCurrentLogins && (oldEntries.Count > 0 || oldFolders.Count > 0))
+                {
+                    var merged = target.CloneData();
+                    foreach (string folder in oldFolders)
+                    {
+                        try { FolderCatalog.Add(merged, folder); } catch (VaultException) { }
+                    }
+                    foreach (var old in oldEntries)
+                    {
+                        bool exists = merged.Entries.Any(e => !e.Deleted && !e.Purged &&
+                            string.Equals(e.Title, old.Title, StringComparison.Ordinal) &&
+                            string.Equals(e.Username, old.Username, StringComparison.Ordinal) &&
+                            string.Equals(e.Password, old.Password, StringComparison.Ordinal) &&
+                            string.Equals(e.Url, old.Url, StringComparison.Ordinal) &&
+                            string.Equals(e.Notes, old.Notes, StringComparison.Ordinal));
+                        if (exists) continue;
+                        if (merged.Entries.Count >= VaultCodec.MaxEntries)
+                            throw new VaultException("Unified vault exceeds the maximum number of entries.");
+                        var copy = old.Clone();
+                        copy.Id = Guid.NewGuid().ToString();
+                        copy.Clock = new Dictionary<string, long> { [deviceId] = 1 };
+                        copy.UpdatedUtc = DateTimeOffset.UtcNow.ToString("O");
+                        copy.Deleted = false;
+                        copy.Purged = false;
+                        copy.ReviewAcknowledgement = "";
+                        if (copy.Folder.Length > 0) FolderCatalog.Add(merged, copy.Folder);
+                        merged.Entries.Add(copy);
+                        imported++;
+                    }
+                    merged.Revision++;
+                    target.Commit(merged, false);
+                }
+                verified = target.ExportEncrypted();
+            }
+            string backupPath = path + ".before-switch-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + ".boshavault";
+            try
+            {
+                AtomicWrite(backupPath, oldEncrypted, null, false);
+                AtomicWrite(path, verified, currentSession.fileHash, false);
+                if (File.Exists(path + ".previous")) File.Delete(path + ".previous");
+            }
+            finally { CryptographicOperations.ZeroMemory(verified); }
+            var opened = await Open(path, targetPassword, deviceId);
+            return new SwitchResult(opened, imported, backupPath);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(oldEncrypted);
+            foreach (var e in oldEntries) { e.Password = ""; e.Username = ""; e.Notes = ""; e.Title = ""; e.Url = ""; }
+            foreach (string file in new[] { staged, staged + ".lock", staged + ".previous" })
+                if (File.Exists(file)) File.Delete(file);
+        }
+    }
     private VaultData CloneData() => JsonSerializer.Deserialize<VaultData>(JsonSerializer.Serialize(Data, JsonOptions.Strict), JsonOptions.Strict)!;
     private void Commit(VaultData candidate, bool keepPrevious = true)
     {

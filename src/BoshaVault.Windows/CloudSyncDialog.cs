@@ -10,9 +10,9 @@ namespace BoshaVault.Windows;
 
 internal static class CloudSyncDialog
 {
-    public static void Show(MainWindow owner, string root, VaultSession vault,
-        Func<bool> current, Action changed, Action<string> copy, bool openPairing = false,
-        Func<string>? getDeviceName = null, Action<string>? saveDeviceName = null)
+    public static void Show(MainWindow owner, string root, string vaultPath, string deviceId, VaultSession vault,
+        Func<bool> current, Action<VaultSession> replaceSession, Action changed, Action<string> copy,
+        bool openPairing = false, Func<string>? getDeviceName = null, Action<string>? saveDeviceName = null)
     {
         using var cancellation = new CancellationTokenSource();
         using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(30) };
@@ -80,6 +80,151 @@ internal static class CloudSyncDialog
             EnsureCurrent();
             SaveSession(signedIn); // Persist token rotation before any subsequent network request.
             return await Assure(signedIn);
+        }
+        async Task<AutomaticCloudSync.Result> RunImmediateSyncAsync(SupabaseSnapshotTransport transport)
+        {
+            var result = await AutomaticCloudSync.RunAsync(transport, profile!,
+                inner => { EnsureCurrent(); int conflicts = vault.MergeCloudSnapshots(inner); changed(); return Task.FromResult((vault.ExportEncrypted(), conflicts)); },
+                () => { EnsureCurrent(); return Task.FromResult(vault.ExportEncrypted()); },
+                store.ReadPending, store.WritePending, () => store.Save(profile!), cancellation.Token,
+                getDeviceName?.Invoke());
+            EnsureCurrent();
+            return result;
+        }
+        async Task JoinOrUnifyWithPairingAsync(SupabaseCloudAccount.Session signedIn, string emailAddr, CloudPairing pairing, CloudProfile? previousProfile)
+        {
+            var transport = new SupabaseSnapshotTransport(http, new Uri(CloudProject.Url),
+                CloudProject.PublishableKey, _ => Task.FromResult(signedIn.AccessToken));
+            bool keepAuto = previousProfile?.AutoSync ?? true;
+            bool keepInventory = previousProfile?.DeviceInventoryConsent ?? false;
+            bool keepAnalytics = previousProfile?.AnalyticsConsent ?? false;
+            Guid oldVaultSlot = previousProfile?.VaultSlot ?? Guid.Empty;
+            Guid oldDeviceSlot = previousProfile?.DeviceSlot ?? Guid.Empty;
+
+            if (pairing.VaultId == vaultId)
+            {
+                if (previousProfile != null && pairing.VaultSlot == previousProfile.VaultSlot)
+                {
+                    Status("This PC is already on the same cloud vault as your other device. Syncing now…");
+                    var synced = await RunImmediateSyncAsync(transport);
+                    Status(synced.AccountVaultSlotCount > 1
+                        ? $"Synced! ({synced.AccountVaultSlotCount} cloud vaults exist on this account — check your other devices.)"
+                        : $"Already unified and up to date! {synced.Conflicts} conflict copies kept.");
+                    return;
+                }
+                profile?.Clear();
+                profile = new CloudProfile
+                {
+                    OwnerId = signedIn.OwnerId, VaultId = vaultId,
+                    VaultSlot = pairing.VaultSlot, DeviceSlot = Guid.NewGuid(),
+                    RecoveryKey = pairing.RecoveryKey, RefreshToken = signedIn.RefreshToken,
+                    Email = emailAddr, AutoSync = keepAuto,
+                    DeviceInventoryConsent = keepInventory, AnalyticsConsent = keepAnalytics
+                };
+                store.WritePending(null);
+                store.Save(profile);
+                if (oldVaultSlot != Guid.Empty && oldDeviceSlot != Guid.Empty && oldVaultSlot != pairing.VaultSlot)
+                {
+                    try { await transport.DeleteSnapshotAsync(oldVaultSlot, oldDeviceSlot, cancellation.Token); }
+                    catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { throw; }
+                    catch { /* Best-effort cleanup of the old split snapshot row. */ }
+                }
+                Connected();
+                Status("Connected! Syncing your passwords now…");
+                var joinedSync = await RunImmediateSyncAsync(transport);
+                Status(joinedSync.AccountVaultSlotCount > 1
+                    ? $"Connected and synced! Note: {joinedSync.AccountVaultSlotCount} cloud vaults still exist on this account."
+                    : $"Connected and synced! This PC now shares the exact same vault with your other devices.");
+                return;
+            }
+
+            if (MessageBox.Show(d,
+                    "Your other device uses a different vault on this cloud account.\n\n" +
+                    "Unify this PC with that vault so all devices share the exact same passwords?\n\n" +
+                    "• Your current local vault will be backed up first.\n" +
+                    "• Any unique logins saved only on this PC will be imported automatically so nothing is lost.",
+                    "Unify cloud vaults", MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK)
+            {
+                Status("Unification cancelled. Your local vault is unchanged.");
+                return;
+            }
+            string? promptedPassword = MainWindow.PromptMasterPassphrase(d,
+                "Unlock unified vault",
+                "Enter the master passphrase of the vault on your other device to unify and merge your logins:");
+            if (string.IsNullOrEmpty(promptedPassword))
+            {
+                Status("Unification cancelled. Your local vault is unchanged.");
+                return;
+            }
+            string targetPassword = promptedPassword;
+            Status("Downloading encrypted snapshots from your other device's vault…");
+            var rows = await transport.ListAsync(pairing.VaultSlot, cancellation.Token);
+            EnsureCurrent();
+            if (rows.Count == 0)
+                throw new VaultException("Your other device has not uploaded a cloud backup yet. Open Sync on that device and tap Sync Now first, then retry.");
+            byte[] key = CloudSnapshotCodec.ParseRecoveryKey(pairing.RecoveryKey);
+            var innerSnapshots = new List<byte[]>();
+            try
+            {
+                long? expectedEpoch = null;
+                foreach (var row in rows)
+                {
+                    byte[] inner = CloudSnapshotCodec.Open(row.Blob, key, pairing.VaultSlot, row.DeviceSlot);
+                    innerSnapshots.Add(inner);
+                    var env = VaultCodec.Parse(inner);
+                    if (env.VaultId != pairing.VaultId.ToString("D"))
+                        throw new VaultException("Cloud vault identity does not match the approved device.");
+                    if (expectedEpoch == null) expectedEpoch = env.KeyEpoch;
+                    else if (env.KeyEpoch != expectedEpoch)
+                        throw new VaultException("Cloud snapshots have mismatched key epochs. Sync your other devices first.");
+                }
+                Status("Backing up local vault and merging unique logins…");
+                var switched = await VaultSession.SwitchToUnifiedCloudVaultAsync(
+                    vaultPath, vault, innerSnapshots, targetPassword, deviceId, importCurrentLogins: true);
+                if (closed || !current()) { switched.Session.Dispose(); throw new OperationCanceledException(); }
+                replaceSession(switched.Session);
+                vault = switched.Session;
+                vaultId = Guid.Parse(vault.Data.VaultId);
+                profile?.Clear();
+                profile = new CloudProfile
+                {
+                    OwnerId = signedIn.OwnerId,
+                    VaultId = pairing.VaultId,
+                    VaultSlot = pairing.VaultSlot,
+                    DeviceSlot = Guid.NewGuid(),
+                    RecoveryKey = pairing.RecoveryKey,
+                    RefreshToken = signedIn.RefreshToken,
+                    Email = emailAddr,
+                    AutoSync = keepAuto,
+                    DeviceInventoryConsent = keepInventory,
+                    AnalyticsConsent = keepAnalytics
+                };
+                store.WritePending(null);
+                store.Save(profile);
+                if (oldVaultSlot != Guid.Empty && oldDeviceSlot != Guid.Empty && oldVaultSlot != pairing.VaultSlot)
+                {
+                    try { await transport.DeleteSnapshotAsync(oldVaultSlot, oldDeviceSlot, cancellation.Token); }
+                    catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { throw; }
+                    catch { /* Best-effort cleanup of this PC's old split cloud row; unified vault is already saved locally. */ }
+                }
+                Connected();
+                Status("Uploading unified vault so all your devices stay in sync…");
+                var syncResult = await RunImmediateSyncAsync(transport);
+                string importedText = switched.ImportedEntries == 0
+                    ? ""
+                    : $" {switched.ImportedEntries} unique login(s) from this PC were merged.";
+                string splitNote = syncResult.AccountVaultSlotCount > 1
+                    ? " Another device may still be on an old split vault — open Sync on that device and unify it too."
+                    : " All devices on this account now share the exact same cloud vault.";
+                Status($"Unified and synced!{importedText} Old vault backup saved locally.{splitNote}");
+            }
+            finally
+            {
+                targetPassword = "";
+                CryptographicOperations.ZeroMemory(key);
+                foreach (byte[] inner in innerSnapshots) CryptographicOperations.ZeroMemory(inner);
+                foreach (var row in rows) CryptographicOperations.ZeroMemory(row.Blob);
+            }
         }
         void Connected()
         {
@@ -228,17 +373,17 @@ internal static class CloudSyncDialog
             {
                 var signedIn = await Refresh();
                 var transport = new SupabaseSnapshotTransport(http, new Uri(CloudProject.Url), CloudProject.PublishableKey, _ => Task.FromResult(signedIn.AccessToken));
-                var result = await AutomaticCloudSync.RunAsync(transport, profile,
-                    inner => { EnsureCurrent(); int conflicts = vault.MergeCloudSnapshots(inner); changed(); return Task.FromResult((vault.ExportEncrypted(), conflicts)); },
-                    () => { EnsureCurrent(); return Task.FromResult(vault.ExportEncrypted()); },
-                    store.ReadPending, store.WritePending, () => store.Save(profile), cancellation.Token,
-                    getDeviceName?.Invoke());
-                EnsureCurrent();
+                var result = await RunImmediateSyncAsync(transport);
                 string visibility = profile.DeviceInventoryConsent
                     ? profile.DeviceInventoryState == "visible"
                         ? " This app session is listed in your cloud account."
                         : " Session listing will retry on the next successful sync."
                     : "";
+                if (result.AccountVaultSlotCount > 1)
+                {
+                    Status($"⚠ Warning: {result.AccountVaultSlotCount} separate cloud vaults exist on this account. Click 'Unify with my other device's vault' below so all devices share the exact same passwords.{visibility}");
+                    return;
+                }
                 Status($"Cloud is up to date. {result.Conflicts} conflict copies kept.{visibility}");
             }, true, inBody: true);
             addDeviceButton = Action("Add new device · PC or phone", async () =>
@@ -249,6 +394,15 @@ internal static class CloudSyncDialog
                 EnsureCurrent();
                 Status("Add device session closed. Check your other PC or phone for pairing status.");
             }, true, inBody: true);
+            Action("Unify with my other device's vault", async () =>
+            {
+                var signedIn = await Refresh();
+                EnsureCurrent();
+                var pairing = DeviceJoinWindow.Show(d, http, signedIn, Guid.Empty, () => !closed && current() && vault.IsOpen, cancellation.Token);
+                EnsureCurrent();
+                if (pairing == null) { Status("Unification cancelled. Your local vault is unchanged."); return; }
+                await JoinOrUnifyWithPairingAsync(signedIn, profile!.Email, pairing, profile);
+            }, inBody: true);
             AdvancedAction("Show legacy recovery code / QR", () => {
                 code.Text = CloudPairing.Encode(profile); byte[] png = PairingQr.Render(code.Text);
                 try { using var stream = new MemoryStream(png); var bitmap = new BitmapImage(); bitmap.BeginInit(); bitmap.CacheOption = BitmapCacheOption.OnLoad; bitmap.StreamSource = stream; bitmap.EndInit(); bitmap.Freeze(); qr.Source = bitmap; qr.Visibility = Visibility.Visible; }
@@ -317,15 +471,35 @@ internal static class CloudSyncDialog
             async Task Connect(bool existing)
             {
                 string secret = password.Password, pairingCode = legacyJoin.Password; password.Clear(); legacyJoin.Clear();
+                string addr = email.Text.Trim();
                 try
                 {
-                    var signedIn = await Assure(await auth.SignIn(email.Text.Trim(), secret, cancellation.Token)); EnsureCurrent();
-                    var pairing = existing ? CloudPairing.Decode(pairingCode.Trim(), vaultId, signedIn.OwnerId) : null;
-                    profile = new CloudProfile { OwnerId = signedIn.OwnerId, VaultId = vaultId,
-                        VaultSlot = pairing?.VaultSlot ?? Guid.NewGuid(), DeviceSlot = Guid.NewGuid(),
-                        RecoveryKey = pairing?.RecoveryKey ?? CloudSnapshotCodec.NewRecoveryKey(),
-                        RefreshToken = signedIn.RefreshToken, Email = email.Text.Trim() };
-                    store.Save(profile); Connected();
+                    var signedIn = await Assure(await auth.SignIn(addr, secret, cancellation.Token)); EnsureCurrent();
+                    if (existing)
+                    {
+                        var pairing = CloudPairing.Decode(pairingCode.Trim(), Guid.Empty, signedIn.OwnerId);
+                        await JoinOrUnifyWithPairingAsync(signedIn, addr, pairing, null);
+                        return;
+                    }
+                    var transport = new SupabaseSnapshotTransport(http, new Uri(CloudProject.Url),
+                        CloudProject.PublishableKey, _ => Task.FromResult(signedIn.AccessToken));
+                    var existingSlots = await transport.ListAccountVaultSlotsAsync(cancellation.Token);
+                    EnsureCurrent();
+                    if (existingSlots.Count > 0)
+                        throw new VaultException("This cloud account already has a synced vault on another device. Use 'Join via another PC or phone · easy approval' (or your legacy recovery code) so all your devices share the exact same passwords.");
+                    profile = new CloudProfile
+                    {
+                        OwnerId = signedIn.OwnerId, VaultId = vaultId,
+                        VaultSlot = Guid.NewGuid(), DeviceSlot = Guid.NewGuid(),
+                        RecoveryKey = CloudSnapshotCodec.NewRecoveryKey(),
+                        RefreshToken = signedIn.RefreshToken, Email = addr
+                    };
+                    store.WritePending(null);
+                    store.Save(profile);
+                    Connected();
+                    Status("Cloud vault created! Uploading initial encrypted backup…");
+                    await RunImmediateSyncAsync(transport);
+                    Status("Cloud vault created and synced! You can now add your other PCs or phones.");
                 }
                 finally { secret = ""; pairingCode = ""; }
             }
@@ -344,18 +518,10 @@ internal static class CloudSyncDialog
                 try
                 {
                     var signedIn = await Assure(await auth.SignIn(addr, secret, cancellation.Token)); EnsureCurrent();
-                    var pairing = DeviceJoinWindow.Show(d, http, signedIn, vaultId, () => !closed && current() && vault.IsOpen, cancellation.Token);
+                    var pairing = DeviceJoinWindow.Show(d, http, signedIn, Guid.Empty, () => !closed && current() && vault.IsOpen, cancellation.Token);
                     EnsureCurrent();
                     if (pairing == null) { Status("Pairing cancelled. Your local vault is unchanged."); return; }
-                    profile = new CloudProfile
-                    {
-                        OwnerId = signedIn.OwnerId, VaultId = vaultId,
-                        VaultSlot = pairing.VaultSlot, DeviceSlot = Guid.NewGuid(),
-                        RecoveryKey = pairing.RecoveryKey, RefreshToken = signedIn.RefreshToken, Email = addr
-                    };
-                    store.Save(profile);
-                    Connected();
-                    Status("Connected! This PC will now sync automatically alongside your other devices.");
+                    await JoinOrUnifyWithPairingAsync(signedIn, addr, pairing, null);
                 }
                 finally { secret = ""; }
             }, true);

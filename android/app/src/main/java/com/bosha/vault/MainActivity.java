@@ -119,10 +119,12 @@ public final class MainActivity extends Activity {
                         if(client.auth.factors(signed).requiresChallenge(signed)){autoSession=null;result="Cloud paused · verify 2FA in Sync";nextCloudCheck=SystemClock.elapsedRealtime()+60000;return;}
                         autoSession=signed;autoSessionSlot=profile.getString("vaultSlot");autoSessionUntil=SystemClock.elapsedRealtime()+45000;
                     }
-                    int conflicts=client.syncAutomatic(engine,null,profile,store,signed);if(conflicts>0)result="Cloud synced · "+conflicts+" conflict copies";
+                    int conflicts=client.syncAutomatic(engine,null,profile,store,signed);
+                    if(client.lastAccountVaultSlotCount>1)result="⚠ Multiple vaults on account · open Sync to unify";
+                    else if(conflicts>0)result="Cloud synced · "+conflicts+" conflict copies";
                 }
             }catch(Exception e){autoSession=null;result="Cloud offline · changes retry automatically";}
-            finally{CloudSettingsStore.clear(profile);if(client!=null)client.close();autoClient=null;String status=result;runOnUiThread(()->{if(active&&stamp==epoch&&syncStatus!=null){syncStatus.setText(status);if(status.startsWith("Cloud synced"))renderList();}});}
+            finally{CloudSettingsStore.clear(profile);if(client!=null)client.close();autoClient=null;String status=result;runOnUiThread(()->{if(active&&stamp==epoch&&syncStatus!=null){syncStatus.setText(status);if(status.startsWith("Cloud synced")||status.startsWith("⚠"))renderList();}});}
         });
     }
     private void toast(String s){Toast.makeText(this,s,Toast.LENGTH_LONG).show();}
@@ -568,9 +570,15 @@ public final class MainActivity extends Activity {
             b.addView(Ui.button(this,"Sync now",true,()->cloudRefresh(client,profile,store,status,signedIn->{int[] conflicts={0};cloudTask(status,()->conflicts[0]=client.sync(engine,profile,store,signedIn),()->{String listing=profile.optBoolean("deviceInventoryConsent",false)
                 ?(profile.optString("deviceInventoryState").equals("visible")?" The app session is visible in your account list.":" Session listing will retry on the next successful sync.")
                 :"";
-                status.setText("Synced successfully. "+conflicts[0]+" conflict copies kept."+listing);renderList();});})));
+                if(client.lastAccountVaultSlotCount>1){
+                    status.setText("⚠ Warning: "+client.lastAccountVaultSlotCount+" separate cloud vaults exist on this account. Tap 'Unify with another device's vault' below so all devices share the exact same passwords."+listing);
+                }else{
+                    status.setText("Synced successfully. "+conflicts[0]+" conflict copies kept."+listing);
+                }
+                renderList();});})));
             b.addView(Ui.button(this,"Support tickets",false,()->supportTickets(client,profile,store,status)));
             b.addView(Ui.button(this,"Add new device · PC or phone",true,()->{d.dismiss();approveNewDevice();}));
+            b.addView(Ui.button(this,"Unify with another device's vault",false,()->{d.dismiss();connectToPc("");}));
             LinearLayout advancedCloud=Ui.column(this);advancedCloud.setVisibility(View.GONE);
             b.addView(Ui.button(this,"Security & advanced cloud options ▾",false,()->advancedCloud.setVisibility(
                 advancedCloud.getVisibility()==View.GONE?View.VISIBLE:View.GONE)));
@@ -597,9 +605,17 @@ public final class MainActivity extends Activity {
                 String address=email.getText().toString().trim(),secret=password.getText().toString(),pairingCode=code.getText().toString().trim();password.setText("");code.setText("");
                 CloudAuth.Session[] session={null};cloudTask(status,()->session[0]=client.signIn(address,secret),()->cloudAssure(client,session[0],null,store,status,false,signedIn->cloudTask(status,()->{
                     if(!active||stamp!=epoch)throw new IOException("Cloud operation cancelled.");
+                    if(!existing){
+                        Set<String> slots=client.accountVaultSlots(signedIn);
+                        if(!slots.isEmpty())throw new Exception("This cloud account already has a synced vault on another device. Tap 'Connect to another device · PC or phone' so all your devices share the exact same passwords.");
+                    }
                     JSONObject pairing=existing?CloudSnapshot.pairing(pairingCode,localVaultId,signedIn.owner):null;
                     JSONObject next=new JSONObject().put("version",1).put("ownerId",signedIn.owner).put("vaultId",localVaultId).put("vaultSlot",pairing==null?UUID.randomUUID().toString():pairing.getString("vaultSlot")).put("deviceSlot",UUID.randomUUID().toString()).put("recoveryKey",pairing==null?CloudSnapshot.newKey():pairing.getString("recoveryKey")).put("refreshToken",signedIn.refresh).put("email",address).put("lastSyncUtc","").put("autoSync",true);
-                    try{store.save(next);}finally{CloudSettingsStore.clear(next);}
+                    try{
+                        store.writePending(null);
+                        store.save(next);
+                        client.sync(engine,next,store,signedIn);
+                    }finally{CloudSettingsStore.clear(next);}
                 },()->{d.dismiss();cloud();})));
             }));
             b.addView(Ui.button(this,"Email verification & legacy recovery ▾",false,()->
@@ -813,31 +829,115 @@ public final class MainActivity extends Activity {
                                         status.setText("Waiting for your other device to approve the matching six-digit code…");
                                         handler.postDelayed(poll[0],2000);return;
                                     }
+                                    JSONObject[] pairedHolder={null};boolean[] needsUnify={false};String[] doneToast={"Connected! All your devices stay synced automatically."};
                                     cloudTask(status,()->{
                                         String secretPairing=peer[0].open(sealed[0]);
-                                        JSONObject paired=CloudSnapshot.pairing(secretPairing,existing?engine.snapshot().getString("vaultId"):null,verified.owner);
+                                        JSONObject paired=CloudSnapshot.pairing(secretPairing,null,verified.owner);
                                         if(existing){
                                             if(!engine.isOpen())throw new IOException("Unlock your vault before pairing.");
-                                            JSONObject old=store.load(paired.getString("vaultId"));
-                                            if(old!=null){CloudSettingsStore.clear(old);throw new Exception("This vault is already connected. Disconnect explicitly before changing cloud keys.");}
-                                        }else if(Store.vault(MainActivity.this).exists())throw new IOException("Vault was created during pairing. No data was replaced.");
+                                            String currentVaultId=engine.snapshot().getString("vaultId");
+                                            if(!paired.getString("vaultId").equals(currentVaultId)){
+                                                pairedHolder[0]=paired;needsUnify[0]=true;return;
+                                            }
+                                            JSONObject old=store.load(currentVaultId);
+                                            String oldSlot=old==null?"":old.optString("vaultSlot","");
+                                            String oldDevice=old==null?"":old.optString("deviceSlot","");
+                                            boolean keepAuto=old==null||old.optBoolean("autoSync",true);
+                                            boolean keepInv=old!=null&&old.optBoolean("deviceInventoryConsent",false);
+                                            boolean keepAna=old!=null&&old.optBoolean("analyticsConsent",false);
+                                            if(old!=null&&oldSlot.equals(paired.getString("vaultSlot"))){
+                                                try{
+                                                    client.pairingComplete(peer[0],verified);
+                                                    client.sync(engine,old,store,verified);
+                                                    doneToast[0]="Already on the same cloud vault — synced successfully!";
+                                                }finally{CloudSettingsStore.clear(old);CloudSettingsStore.clear(paired);}
+                                                return;
+                                            }
+                                            CloudSettingsStore.clear(old);
+                                            JSONObject profile=new JSONObject()
+                                                .put("version",1).put("ownerId",verified.owner).put("vaultId",paired.getString("vaultId"))
+                                                .put("vaultSlot",paired.getString("vaultSlot")).put("deviceSlot",UUID.randomUUID().toString())
+                                                .put("recoveryKey",paired.getString("recoveryKey")).put("refreshToken",verified.refresh)
+                                                .put("email",address).put("lastSyncUtc","").put("autoSync",keepAuto)
+                                                .put("deviceInventoryConsent",keepInv).put("analyticsConsent",keepAna);
+                                            try{
+                                                store.writePending(null);store.save(profile);
+                                                if(!oldSlot.isEmpty()&&!oldDevice.isEmpty()&&!oldSlot.equals(paired.getString("vaultSlot"))){
+                                                    try{client.deleteSnapshot(oldSlot,oldDevice,verified);}catch(Exception ignored){}
+                                                }
+                                                client.pairingComplete(peer[0],verified);
+                                                client.sync(engine,profile,store,verified);
+                                            }finally{CloudSettingsStore.clear(profile);CloudSettingsStore.clear(paired);}
+                                            return;
+                                        }
+                                        if(Store.vault(MainActivity.this).exists())throw new IOException("Vault was created during pairing. No data was replaced.");
                                         List<byte[]> snapshots=null;
                                         try{
-                                            if(!existing){
-                                                snapshots=client.firstSnapshots(paired,verified);
-                                                VaultEngine.importNew(Store.vault(MainActivity.this),snapshots.get(0),passphrase,Store.device(MainActivity.this));
-                                                engine.open(passphrase);engine.revokeTrust();
-                                                if(snapshots.size()>1)engine.mergeCloud(snapshots.subList(1,snapshots.size()));
-                                            }
+                                            snapshots=client.firstSnapshots(paired,verified);
+                                            VaultEngine.importNew(Store.vault(MainActivity.this),snapshots.get(0),passphrase,Store.device(MainActivity.this));
+                                            engine.open(passphrase);engine.revokeTrust();
+                                            if(snapshots.size()>1)engine.mergeCloud(snapshots.subList(1,snapshots.size()));
                                             JSONObject profile=new JSONObject()
                                                 .put("version",1).put("ownerId",verified.owner).put("vaultId",paired.getString("vaultId"))
                                                 .put("vaultSlot",paired.getString("vaultSlot")).put("deviceSlot",UUID.randomUUID().toString())
                                                 .put("recoveryKey",paired.getString("recoveryKey")).put("refreshToken",verified.refresh)
                                                 .put("email",address).put("lastSyncUtc","").put("autoSync",true);
-                                            try{store.save(profile);}finally{CloudSettingsStore.clear(profile);}
-                                            client.pairingComplete(peer[0],verified);
-                                        }finally{if(snapshots!=null)for(byte[] s:snapshots)Arrays.fill(s,(byte)0);}
-                                    },()->{finished[0]=true;status.setText("Connected! All your devices stay synced automatically.");d.dismiss();showVault();});
+                                            try{store.writePending(null);store.save(profile);client.pairingComplete(peer[0],verified);client.sync(engine,profile,store,verified);}
+                                            finally{CloudSettingsStore.clear(profile);}
+                                        }finally{CloudSettingsStore.clear(paired);if(snapshots!=null)for(byte[] s:snapshots)Arrays.fill(s,(byte)0);}
+                                    },()->{
+                                        if(!needsUnify[0]){finished[0]=true;status.setText(doneToast[0]);d.dismiss();toast(doneToast[0]);showVault();return;}
+                                        JSONObject paired=pairedHolder[0];
+                                        LinearLayout ub=Ui.column(MainActivity.this);
+                                        ub.addView(Ui.text(MainActivity.this,"Your other device uses a different vault on this cloud account.\n\nUnify this phone with that vault so all devices share the exact same passwords? Your current local vault will be backed up first and any unique logins on this phone will be merged automatically.",13,Ui.MUTED,false));
+                                        EditText targetMaster=Ui.field(ub,"Master passphrase of your other device's vault","",true,1024);
+                                        TextView unifyStatus=Ui.text(MainActivity.this,"Ready to unify.",12,Ui.MUTED,false);
+                                        ub.addView(unifyStatus);
+                                        AlertDialog ud=dialog("Unify cloud vaults",ub);
+                                        boolean[] unified={false};
+                                        ud.setOnDismissListener(ux->{dialogs.remove(ud);clearCloudFields(ub);if(!unified[0]){CloudSettingsStore.clear(paired);status.setText("Unification cancelled. Your local vault is unchanged.");}});
+                                        ub.addView(Ui.button(MainActivity.this,"Unify & merge",true,()->{
+                                            String targetPass=targetMaster.getText().toString();
+                                            if(targetPass.isEmpty()){unifyStatus.setText("Enter the master passphrase of your other device's vault.");return;}
+                                            targetMaster.setText("");
+                                            int[] importedCount={0};
+                                            cloudTask(unifyStatus,()->{
+                                                if(!engine.isOpen())throw new IOException("Unlock your vault before unifying.");
+                                                JSONObject old=store.load(engine.snapshot().getString("vaultId"));
+                                                String oldSlot=old==null?"":old.optString("vaultSlot","");
+                                                String oldDevice=old==null?"":old.optString("deviceSlot","");
+                                                boolean keepAuto=old==null||old.optBoolean("autoSync",true);
+                                                boolean keepInv=old!=null&&old.optBoolean("deviceInventoryConsent",false);
+                                                boolean keepAna=old!=null&&old.optBoolean("analyticsConsent",false);
+                                                CloudSettingsStore.clear(old);
+                                                List<byte[]> snapshots=client.firstSnapshots(paired,verified);
+                                                try{
+                                                    importedCount[0]=VaultEngine.switchToUnifiedCloudVault(Store.vault(MainActivity.this),engine,snapshots,targetPass,Store.device(MainActivity.this));
+                                                    engine.open(targetPass);Biometrics.disable(MainActivity.this);
+                                                    JSONObject nextProfile=new JSONObject()
+                                                        .put("version",1).put("ownerId",verified.owner).put("vaultId",paired.getString("vaultId"))
+                                                        .put("vaultSlot",paired.getString("vaultSlot")).put("deviceSlot",UUID.randomUUID().toString())
+                                                        .put("recoveryKey",paired.getString("recoveryKey")).put("refreshToken",verified.refresh)
+                                                        .put("email",address).put("lastSyncUtc","").put("autoSync",keepAuto)
+                                                        .put("deviceInventoryConsent",keepInv).put("analyticsConsent",keepAna);
+                                                    try{
+                                                        store.writePending(null);store.save(nextProfile);
+                                                        if(!oldSlot.isEmpty()&&!oldDevice.isEmpty()&&!oldSlot.equals(paired.getString("vaultSlot"))){
+                                                            try{client.deleteSnapshot(oldSlot,oldDevice,verified);}catch(Exception ignored){}
+                                                        }
+                                                        try{client.pairingComplete(peer[0],verified);}catch(Exception ignored){}
+                                                        client.sync(engine,nextProfile,store,verified);
+                                                    }finally{CloudSettingsStore.clear(nextProfile);}
+                                                }finally{for(byte[] s:snapshots)Arrays.fill(s,(byte)0);}
+                                            },()->{
+                                                unified[0]=true;CloudSettingsStore.clear(paired);
+                                                ud.dismiss();finished[0]=true;d.dismiss();
+                                                String msg="Unified and synced!"+(importedCount[0]>0?" "+importedCount[0]+" unique login(s) merged.":"")+" Old vault backed up locally.";
+                                                toast(msg);showVault();
+                                            });
+                                        }));
+                                        ub.addView(Ui.button(MainActivity.this,"Cancel",false,ud::dismiss));
+                                    });
                                 });
                             }};
                             handler.postDelayed(poll[0],300);

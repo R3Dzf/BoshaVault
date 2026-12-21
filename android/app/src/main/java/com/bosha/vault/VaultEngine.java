@@ -176,6 +176,81 @@ public final class VaultEngine implements AutoCloseable {
         try{Files.write(staged.toPath(),bytes);try(VaultEngine test=new VaultEngine(staged,device)){test.open(password);}try(VaultEngine target=new VaultEngine(destination,device)){target.write(bytes,null,false);}}
         finally{Files.deleteIfExists(staged.toPath());Files.deleteIfExists(new File(staged+".lock").toPath());}
     }
+    private synchronized void replaceFileWithVerified(byte[] verifiedBytes)throws Exception{
+        ensure();write(verifiedBytes,hash,false);Files.deleteIfExists(new File(path+".previous").toPath());
+    }
+    /** Safely unifies a split local vault into the account's primary cloud vault without losing unique logins. */
+    public static int switchToUnifiedCloudVault(File destination,VaultEngine currentEngine,List<byte[]> targetSnapshots,String targetPassword,String device)throws Exception{
+        if(targetSnapshots==null||targetSnapshots.isEmpty()||targetSnapshots.size()>64)throw new Exception("No valid cloud snapshots were provided.");
+        byte[] oldEncrypted=currentEngine.export();
+        JSONObject oldData=currentEngine.snapshot();
+        List<JSONObject> oldEntries=new ArrayList<>();
+        JSONArray rawEntries=oldData.getJSONArray("entries");
+        for(int i=0;i<rawEntries.length();i++){
+            JSONObject e=rawEntries.getJSONObject(i);
+            if(!e.optBoolean("deleted",false)&&!e.optBoolean("purged",false))oldEntries.add(new JSONObject(e.toString()));
+        }
+        List<String> oldFolders=new ArrayList<>();
+        JSONArray rawFolders=oldData.optJSONArray("folders");
+        if(rawFolders!=null)for(int i=0;i<rawFolders.length();i++)oldFolders.add(rawFolders.getString(i));
+        File staged=new File(destination.getParentFile(),UUID.randomUUID()+".unify");
+        byte[] verified=null;
+        try{
+            Files.write(staged.toPath(),targetSnapshots.get(0));
+            int imported=0;
+            try(VaultEngine target=new VaultEngine(staged,device)){
+                target.open(targetPassword);
+                target.revokeTrust();
+                if(targetSnapshots.size()>1)target.mergeCloud(targetSnapshots.subList(1,targetSnapshots.size()));
+                if(!oldEntries.isEmpty()||!oldFolders.isEmpty()){
+                    JSONObject merged=target.snapshot();
+                    for(String folder:oldFolders){try{FolderCatalog.add(merged,folder);}catch(Exception ignored){}}
+                    JSONArray targetEntries=merged.getJSONArray("entries");
+                    for(JSONObject old:oldEntries){
+                        boolean duplicate=false;
+                        for(int i=0;i<targetEntries.length();i++){
+                            JSONObject cur=targetEntries.getJSONObject(i);
+                            if(!cur.optBoolean("deleted",false)&&!cur.optBoolean("purged",false)
+                                &&cur.getString("title").equals(old.getString("title"))
+                                &&cur.getString("username").equals(old.getString("username"))
+                                &&cur.getString("password").equals(old.getString("password"))
+                                &&cur.getString("url").equals(old.getString("url"))
+                                &&cur.getString("notes").equals(old.getString("notes"))){duplicate=true;break;}
+                        }
+                        if(duplicate)continue;
+                        if(targetEntries.length()>=10000)throw new Exception("Unified vault exceeds the entry limit.");
+                        JSONObject copy=new JSONObject(old.toString());
+                        copy.put("id",UUID.randomUUID().toString())
+                            .put("clock",new JSONObject().put(device,1))
+                            .put("updatedUtc",Instant.now().toString())
+                            .put("deleted",false).put("purged",false).put("reviewAcknowledgement","");
+                        String folder=copy.optString("folder","").trim();
+                        if(folder.isEmpty())folder="Personal";
+                        copy.put("folder",FolderCatalog.normalize(folder));
+                        FolderCatalog.add(merged,copy.getString("folder"));
+                        JSONArray folderNames=merged.getJSONArray("folders");
+                        for(int i=0;i<folderNames.length();i++)if(folderNames.getString(i).equalsIgnoreCase(copy.getString("folder"))){copy.put("folder",folderNames.getString(i));break;}
+                        targetEntries.put(copy);
+                        imported++;
+                    }
+                    merged.put("revision",merged.getLong("revision")+1);
+                    target.commit(merged,false);
+                }
+                verified=target.export();
+            }
+            File backup=new File(destination.getParentFile(),"vault.before-switch-"+System.currentTimeMillis()+".boshavault");
+            try(VaultEngine backupWriter=new VaultEngine(backup,device)){backupWriter.write(oldEncrypted,null,false);}
+            finally{Files.deleteIfExists(new File(backup+".lock").toPath());}
+            currentEngine.replaceFileWithVerified(verified);
+            return imported;
+        }finally{
+            Arrays.fill(oldEncrypted,(byte)0);
+            if(verified!=null)Arrays.fill(verified,(byte)0);
+            Files.deleteIfExists(staged.toPath());
+            Files.deleteIfExists(new File(staged+".lock").toPath());
+            Files.deleteIfExists(new File(staged+".previous").toPath());
+        }
+    }
     private static void newPassword(String p)throws Exception{if(p.length()<16||p.getBytes(StandardCharsets.UTF_8).length>1024)throw new Exception("Use a master passphrase with at least 16 characters.");}
     private synchronized void commit(JSONObject candidate)throws Exception{commit(candidate,true);}
     private synchronized void commit(JSONObject candidate,boolean previous)throws Exception{

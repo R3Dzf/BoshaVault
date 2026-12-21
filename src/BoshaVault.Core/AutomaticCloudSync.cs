@@ -8,7 +8,7 @@ namespace BoshaVault.Core;
 /// <summary>Serialized encrypted sync; network I/O never owns an unlocked vault key.</summary>
 public static class AutomaticCloudSync
 {
-    public sealed record Result(bool Uploaded, bool Downloaded, int Conflicts, bool WaitingForUnlock);
+    public sealed record Result(bool Uploaded, bool Downloaded, int Conflicts, bool WaitingForUnlock, int AccountVaultSlotCount = 1);
     private sealed record CacheRow(Guid DeviceSlot, byte[] Blob);
     public static string Digest(ReadOnlySpan<byte> bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
     public static string Stamp(IEnumerable<RemoteSnapshotMetadata> rows, Guid own) => Digest(Encoding.UTF8.GetBytes(string.Join("\n", rows.Where(x => x.DeviceSlot != own).OrderBy(x => x.DeviceSlot).Select(x => x.DeviceSlot.ToString("D") + ":" + x.Digest))));
@@ -137,7 +137,19 @@ public static class AutomaticCloudSync
                 catch(OperationCanceledException) when(ct.IsCancellationRequested){throw;}
                 catch{}
             }
-            return new(uploaded, downloaded, conflicts, profile.DownloadedStamp != profile.MergedStamp);
+            int vaultSlotCount = 1;
+            try
+            {
+                var slots = await transport.ListAccountVaultSlotsAsync(ct);
+                if (slots.Count > 0)
+                    vaultSlotCount = slots.ContainsKey(profile.VaultSlot) ? slots.Count : slots.Count + 1;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) when (ex is VaultException or System.Net.Http.HttpRequestException or System.IO.IOException)
+            {
+                // Split-vault detection is best-effort metadata; never fail an otherwise successful sync.
+            }
+            return new(uploaded, downloaded, conflicts, profile.DownloadedStamp != profile.MergedStamp, vaultSlotCount);
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)

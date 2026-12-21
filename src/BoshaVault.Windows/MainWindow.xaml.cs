@@ -202,6 +202,7 @@ public partial class MainWindow : Window
                     ? opened.ExportEncrypted() : File.ReadAllBytes(vaultPath)),
                 store.ReadPending, store.WritePending, () => store.Save(profile), deviceLabel: preferences.DeviceName);
             CloudStatus.Text = result.WaitingForUnlock ? "Cloud update ready · unlock to apply" :
+                result.AccountVaultSlotCount > 1 ? "⚠ Multiple vaults on account · open Sync to unify" :
                 result.Conflicts > 0 ? $"Cloud synced · {result.Conflicts} conflict copies" : "Cloud synced · up to date";
         }
         catch (Exception ex) when (ex is VaultException or IOException or System.Net.Http.HttpRequestException or CryptographicException or UnauthorizedAccessException or OperationCanceledException)
@@ -345,10 +346,10 @@ public partial class MainWindow : Window
         if (session == null || undoEntryId == null || DateTime.UtcNow > undoUntil) return;
         Guard(() => { var entry = session.Data.Entries.FirstOrDefault(x => x.Id == undoEntryId && x.Deleted && !x.Purged); if (entry == null) return; var copy = entry.Clone(); copy.Deleted = false; session.Upsert(copy); undoEntryId = null; UndoButton.Visibility = Visibility.Collapsed; MarkVaultChanged(); Refresh(); SetStatus("Login restored."); });
     }
-    private static string? PromptMasterPassphrase(Window owner)
+    internal static string? PromptMasterPassphrase(Window owner, string? title = null, string? message = null)
     {
-        var prompt = new FormDialog(owner, "Unlock restored vault", 460);
-        prompt.Label("Approved! Enter your vault master passphrase to decrypt and open your synced vault on this PC.");
+        var prompt = new FormDialog(owner, title ?? "Unlock restored vault", 460);
+        prompt.Label(message ?? "Approved! Enter your vault master passphrase to decrypt and open your synced vault on this PC.");
         var box = prompt.Secret("Vault master passphrase");
         string? result = null;
         prompt.Action("Unlock & finish", () =>
@@ -953,8 +954,21 @@ public partial class MainWindow : Window
         {
             await cloudGate.WaitAsync(); cloudGate.Release();
             if (session == null) return;
-            var opened = session; int stamp = generation;
-            CloudSyncDialog.Show(this, root, opened, () => session == opened && generation == stamp,
+            VaultSession active = session; int stamp = generation;
+            CloudSyncDialog.Show(this, root, vaultPath, deviceId, active,
+                () => session == active && generation == stamp,
+                switched =>
+                {
+                    var old = active;
+                    active = switched;
+                    session = switched;
+                    selected = null;
+                    filter = "all"; folderFilter = null; SearchBox.Clear();
+                    old.Dispose();
+                    MarkVaultChanged();
+                    Refresh();
+                    Touch();
+                },
                 () => { Refresh(); Touch(); }, Copy, openPairing, () => preferences.DeviceName, SaveDeviceName);
         }
         finally { cloudDialogOpen = false; if (!new CloudProfileStore(root).Exists) CloudStatus.Text = "Cloud is optional"; nextCloudCheck = DateTime.MinValue; }

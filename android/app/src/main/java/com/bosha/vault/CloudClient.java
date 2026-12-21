@@ -19,6 +19,7 @@ final class CloudClient implements AutoCloseable {
     private volatile HttpsURLConnection connection;
     private volatile boolean cancelled;
     private volatile boolean persistingRefresh;
+    volatile int lastAccountVaultSlotCount=1;
     final CloudAuth auth;
     CloudClient(Guard guard){this(guard,"unknown");}
     CloudClient(Guard guard,String appVersion){this.guard=guard;this.appVersion=appVersion==null||appVersion.isBlank()?"unknown":appVersion;auth=new CloudAuth((method,path,body,access)->request(method,path,body,access,method.equals("POST")&&path.equals("auth/v1/factors")?524288:65536));}
@@ -278,6 +279,12 @@ final class CloudClient implements AutoCloseable {
                 try{if(previous.isEmpty()||now.toEpochMilli()-Instant.parse(previous).toEpochMilli()>60000)changed=true;}catch(Exception invalid){changed=true;}
                 if(changed){profile.put("lastSyncUtc",now.toString());store.save(profile);}
                 if(profile.optBoolean("analyticsConsent",false)){try{recordAnalyticsEvent(session,"sync_result","success",resourceBucket(transferBytes));}catch(Exception ignored){}}
+                int slotCount=1;
+                try{
+                    Set<String> slots=accountVaultSlots(session);
+                    if(!slots.isEmpty())slotCount=slots.contains(slot)?slots.size():slots.size()+1;
+                }catch(Exception ignored){}
+                lastAccountVaultSlotCount=slotCount;
                 return conflicts;
             }catch(Exception syncFailure){
                 if(!cancelled&&profile.optBoolean("analyticsConsent",false)){try{recordAnalyticsEvent(session,"sync_result","failure",resourceBucket(transferBytes));}catch(Exception ignored){}}
@@ -364,6 +371,28 @@ final class CloudClient implements AutoCloseable {
             for(byte[] inner:snapshots)Arrays.fill(inner,(byte)0);
             throw failed;
         }finally{Arrays.fill(key,(byte)0);if(response!=null)Arrays.fill(response,(byte)0);}
+    }
+    /** Lists distinct cloud vault slots belonging to the signed-in account so split vaults are detected. */
+    Set<String> accountVaultSlots(CloudAuth.Session session)throws Exception{
+        byte[] response=request("GET","rest/v1/opaque_device_snapshots?select=vault_slot&limit=64",null,session.access,65536);
+        try{
+            JSONArray rows=StrictJson.array(new String(response,StandardCharsets.UTF_8));
+            if(rows.length()>64)throw new Exception("Invalid cloud vault summary.");
+            Set<String> slots=new LinkedHashSet<>();
+            for(int i=0;i<rows.length();i++){
+                JSONObject row=rows.getJSONObject(i);
+                String slot=row.optString("vault_slot","");
+                if(slot.isEmpty())continue;
+                if(!VaultEngine.id(slot))throw new Exception("Invalid cloud vault identifier.");
+                slots.add(slot);
+            }
+            return slots;
+        }finally{Arrays.fill(response,(byte)0);}
+    }
+    void deleteSnapshot(String vaultSlot,String deviceSlot,CloudAuth.Session session)throws Exception{
+        if(!VaultEngine.id(vaultSlot)||!VaultEngine.id(deviceSlot))throw new Exception("Invalid cloud snapshot identifier.");
+        byte[] response=request("DELETE","rest/v1/opaque_device_snapshots?vault_slot=eq."+vaultSlot+"&device_slot=eq."+deviceSlot,null,session.access,8192);
+        Arrays.fill(response,(byte)0);
     }
     /** Ephemeral device pairing transport. Uses the signed-in account and server RLS;
      * only public keys and ciphertext ever pass through Supabase. */
