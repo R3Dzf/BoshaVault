@@ -14,8 +14,8 @@ Keep your credentials organized, encrypted, and within reach — without making 
 ![Android](https://img.shields.io/badge/Android-9%2B-14866D)
 [![MIT License](https://img.shields.io/badge/License-MIT-6558D9)](LICENSE)
 
-**[Download for Windows](https://github.com/R3Dzf/BoshaVault/releases/tag/windows-v1.21.0)** &nbsp;·&nbsp;
-**[Download for Android](https://github.com/R3Dzf/BoshaVault/releases/tag/android-v1.14.1)** &nbsp;·&nbsp;
+**[Download for Windows](https://github.com/R3Dzf/BoshaVault/releases/tag/windows-v1.22.0)** &nbsp;·&nbsp;
+**[Download for Android](https://github.com/R3Dzf/BoshaVault/releases/tag/android-v1.15.0)** &nbsp;·&nbsp;
 **[Security](docs/SECURITY.md)**
 
 </div>
@@ -46,9 +46,8 @@ The **Calm Pro** interface focuses on what matters: your vault, connected device
 <summary><strong>More about synchronization and device pairing</strong></summary>
 
 - **Cloud sync is optional.** Account credentials and the vault's master passphrase are separate. The cloud service stores encrypted snapshots, not plaintext passwords.
-- **Windows + Android:** A secure, time-limited, approval-based QR flow is available for connecting a phone to a Windows vault.
-- **Android without a PC:** An Android phone can create and use its own vault and cloud account. Two phones can use the same encrypted cloud vault through the advanced recovery-code setup. A simpler phone-to-phone temporary QR flow is not yet available.
-- **Offline transfer:** A private local Wi-Fi connection is supported between Windows and Android; encrypted file backups are another option.
+- **Any device to any device (multiple PCs & phones):** Any already connected Windows PC or Android phone can approve a new Windows PC or Android phone via the two-minute ECDH + six-digit verification flow — automatically discovering the waiting session without copying permanent recovery codes (QR scanning on Android also works).
+- **Offline fallback:** When no other connected device is online, legacy `BVCLOUD1:` recovery codes, private local Wi-Fi transfer (Windows ↔ Android), and encrypted `.boshavault` file backups remain available.
 - **Background sync:** Android limits background task timing. For the quickest synchronization, open and unlock the app on the receiving phone. Offline edits and conflicts are handled through the encrypted merge process.
 
 **Treat cloud recovery codes like secrets:** they can provide access to your encrypted vault key. Never post them in issues, screenshots, or chat messages.
@@ -59,7 +58,7 @@ The **Calm Pro** interface focuses on what matters: your vault, connected device
 
 ### Windows
 
-1. Open **[Download for Windows](https://github.com/R3Dzf/BoshaVault/releases/tag/windows-v1.21.0)** and download `Lockvyn-win-Setup.exe`.
+1. Open **[Download for Windows](https://github.com/R3Dzf/BoshaVault/releases/tag/windows-v1.22.0)** and download `Lockvyn-win-Setup.exe`.
 2. Install and launch Lockvyn, then create a vault with a strong master passphrase.
 3. Add your first login. Use **Sync & Devices** only if you want cloud sync or device pairing.
 4. Future updates can be checked and applied inside the app. The updater shows the expected download size, including a smaller Delta package when available.
@@ -69,7 +68,7 @@ The **Calm Pro** interface focuses on what matters: your vault, connected device
 
 ### Android
 
-1. Open **[Download for Android](https://github.com/R3Dzf/BoshaVault/releases/tag/android-v1.14.1)** and choose `Lockvyn-Android.apk`, or check for updates within your existing installation.
+1. Open **[Download for Android](https://github.com/R3Dzf/BoshaVault/releases/tag/android-v1.15.0)** and choose `Lockvyn-Android.apk`, or check for updates within your existing installation.
 2. Install the signed APK **over the existing app** when updating; do not uninstall your vault.
 3. Create or unlock your vault, then use **Vault**, **Sync**, **Backup**, or **Settings**.
 4. Optional: enable Android Autofill and biometric unlock in Settings. The Autofill control updates its label from the real system setting and can disable Lockvyn as a provider.
