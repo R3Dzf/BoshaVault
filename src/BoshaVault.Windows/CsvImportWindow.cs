@@ -96,6 +96,7 @@ public partial class MainWindow
             try
             {
                 int imported = active.ImportEntries(plan.Entries);
+                MarkVaultChanged();
                 Refresh();
                 lastActivity = DateTime.UtcNow;
                 SetStatus($"Imported {imported} encrypted logins. The plaintext CSV remains on disk until you remove it.");

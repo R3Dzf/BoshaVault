@@ -11,6 +11,7 @@ public static class AutomaticCloudSyncTests
     {
         public readonly Dictionary<Guid, byte[]> Rows = [];
         public readonly List<(string Outcome,long? Bytes,string? Error)> Outcomes = [];
+        public readonly List<string> DisplayNames = [];
         public bool Suspended;
         public int Uploads, Downloads;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
@@ -24,7 +25,12 @@ public static class AutomaticCloudSyncTests
                 return new(HttpStatusCode.OK) { Content=new StringContent(JsonSerializer.Serialize(status),Encoding.UTF8,"application/json") };
             }
             if (request.Method == HttpMethod.Post && path.EndsWith("/rpc/lockvyn_register_cloud_device",StringComparison.Ordinal))
+            {
+                using var doc = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
+                if (doc.RootElement.TryGetProperty("p_display_name", out var label) && label.ValueKind == JsonValueKind.String)
+                    DisplayNames.Add(label.GetString()!);
                 return new(HttpStatusCode.OK) { Content=new StringContent(JsonSerializer.Serialize(Guid.NewGuid()),Encoding.UTF8,"application/json") };
+            }
             if (request.Method == HttpMethod.Post && path.EndsWith("/rpc/lockvyn_record_cloud_sync_outcome",StringComparison.Ordinal))
             {
                 using var doc=JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
@@ -59,51 +65,66 @@ public static class AutomaticCloudSyncTests
         string root = Path.Combine(Path.GetTempPath(), "lockvyn-auto-" + Guid.NewGuid()); Directory.CreateDirectory(root);
         try
         {
-            string first = Path.Combine(root, "a.vault"), second = Path.Combine(root, "b.vault");
-            string password = "synthetic master passphrase long enough", aId = Guid.NewGuid().ToString(), bId = Guid.NewGuid().ToString();
+            string first = Path.Combine(root, "a.vault"), second = Path.Combine(root, "b.vault"), third = Path.Combine(root, "c.vault");
+            string password = "synthetic master passphrase long enough", aId = Guid.NewGuid().ToString(), bId = Guid.NewGuid().ToString(), cId = Guid.NewGuid().ToString();
             using var a = await VaultSession.Create(first, password, aId);
             File.Copy(first, second); using var b = await VaultSession.Open(second, password, bId);
+            File.Copy(first, third); using var c = await VaultSession.Open(third, password, cId);
             var slot = Guid.NewGuid(); string recovery = CloudSnapshotCodec.NewRecoveryKey(); Guid owner = Guid.NewGuid(), id = Guid.Parse(a.Data.VaultId);
             CloudProfile Profile() => new() { OwnerId = owner, VaultId = id, VaultSlot = slot, DeviceSlot = Guid.NewGuid(), RecoveryKey = recovery,
                 RefreshToken = "synthetic-refresh-token-only", Email = "synthetic@example.invalid" };
-            var pa = Profile(); var pb = Profile(); pa.DeviceInventoryConsent=true;
+            var pa = Profile(); var pb = Profile(); var pc = Profile(); pa.DeviceInventoryConsent=true; pc.DeviceInventoryConsent=true;
             var server = new Server(); using var http = new HttpClient(server);
             var transport = new SupabaseSnapshotTransport(http, new Uri("https://synthetic.supabase.co/"), "synthetic_publishable_key_0123456789", _ => Task.FromResult("synthetic_bearer_token_0123456789"));
-            byte[]? pendingA = null, pendingB = null;
-            Task<AutomaticCloudSync.Result> Sync(VaultSession? vault, CloudProfile profile, bool aSide)
+            byte[]? pendingA = null, pendingB = null, pendingC = null;
+            Task<AutomaticCloudSync.Result> Sync(VaultSession? vault, CloudProfile profile, int which, string? label = null)
                 => AutomaticCloudSync.RunAsync(transport, profile,
                     vault == null ? null : snapshots => { int conflicts = vault.MergeCloudSnapshots(snapshots); return Task.FromResult((vault.ExportEncrypted(), conflicts)); },
-                    () => Task.FromResult(vault?.ExportEncrypted() ?? File.ReadAllBytes(aSide ? first : second)),
-                    () => aSide ? pendingA?.ToArray() : pendingB?.ToArray(),
-                    bytes => { if (aSide) pendingA = bytes?.ToArray(); else pendingB = bytes?.ToArray(); }, () => { });
+                    () => Task.FromResult(vault?.ExportEncrypted() ?? File.ReadAllBytes(which == 0 ? first : which == 1 ? second : third)),
+                    () => which == 0 ? pendingA?.ToArray() : which == 1 ? pendingB?.ToArray() : pendingC?.ToArray(),
+                    bytes => { if (which == 0) pendingA = bytes?.ToArray(); else if (which == 1) pendingB = bytes?.ToArray(); else pendingC = bytes?.ToArray(); },
+                    () => { }, deviceLabel: label);
 
             a.Upsert(new VaultEntry { Title = "From Windows", Password = "synthetic-secret-A-123456" });
-            if (!(await Sync(a, pa, true)).Uploaded) throw new Exception("First device was not uploaded.");
-            await Sync(b, pb, false);
+            if (!(await Sync(a, pa, 0, "Work Laptop")).Uploaded) throw new Exception("First device was not uploaded.");
+            await Sync(b, pb, 1);
             if (!b.Data.Entries.Any(x => x.Title == "From Windows")) throw new Exception("Second device did not receive the new login.");
             byte[] unchanged = b.ExportEncrypted(); int uploads = server.Uploads, downloads = server.Downloads;
-            await Sync(b, pb, false);
+            await Sync(b, pb, 1);
             if (server.Uploads != uploads || server.Downloads != downloads || !unchanged.SequenceEqual(b.ExportEncrypted()))
                 throw new Exception("Unchanged vault triggered a download, upload, or encrypted rewrite.");
+            // Three simultaneous Windows PCs editing concurrently on the same cloud account:
+            b.Upsert(new VaultEntry { Title = "From PC 2", Password = "synthetic-secret-PC2-1234" });
+            c.Upsert(new VaultEntry { Title = "From PC 3", Password = "synthetic-secret-PC3-1234" });
+            await Sync(b, pb, 1);
+            await Sync(c, pc, 2, "Home\nInvalid");
+            await Sync(a, pa, 0, "Work Laptop");
+            await Sync(b, pb, 1);
+            if (!a.Data.Entries.Any(x => x.Title == "From PC 2") || !a.Data.Entries.Any(x => x.Title == "From PC 3") ||
+                !b.Data.Entries.Any(x => x.Title == "From PC 3") || !c.Data.Entries.Any(x => x.Title == "From Windows") ||
+                server.Rows.Count != 3)
+                throw new Exception("Three concurrent Windows PCs did not converge cleanly across distinct device slots.");
+            if (!server.DisplayNames.Contains("Work Laptop") || !server.DisplayNames.Contains("Windows app session"))
+                throw new Exception("Device label sanitization did not preserve valid labels and fall back on control chars.");
             a.Upsert(new VaultEntry { Title = "Queued while phone locked", Password = "synthetic-secret-B-123456" });
-            await Sync(a, pa, true);
-            var locked = await Sync(null, pb, false);
+            await Sync(a, pa, 0, "Work Laptop");
+            var locked = await Sync(null, pb, 1);
             if (!locked.WaitingForUnlock || pendingB == null || b.Data.Entries.Any(x => x.Title == "Queued while phone locked"))
                 throw new Exception("Locked vault did not stage only encrypted incoming data.");
             int stagedDownloads = server.Downloads;
-            await Sync(b, pb, false);
+            await Sync(b, pb, 1);
             if (server.Downloads != stagedDownloads || pendingB != null || !b.Data.Entries.Any(x => x.Title == "Queued while phone locked"))
                 throw new Exception("Unlock did not apply the staged encrypted update.");
             byte[] original = b.ExportEncrypted(); byte[] poisoned = server.Rows[pa.DeviceSlot].ToArray(); poisoned[^1] ^= 1; server.Rows[pa.DeviceSlot] = poisoned;
             bool rejected = false;
-            try { await Sync(b, pb, false); } catch (VaultException) { rejected = true; }
+            try { await Sync(b, pb, 1); } catch (VaultException) { rejected = true; }
             if (!rejected || !original.SequenceEqual(b.ExportEncrypted())) throw new Exception("Tampered cloud snapshot changed the vault.");
             if(!server.Outcomes.Any(x=>x.Outcome=="success"&&x.Bytes is > 0&&x.Error==null))
                 throw new Exception("Explicitly opted-in sync did not report bounded success metadata.");
             var beforePauseUploads=server.Uploads;var beforePauseDownloads=server.Downloads;
             byte[] beforePauseVault=a.ExportEncrypted();server.Suspended=true;
             bool paused=false;
-            try{await Sync(a,pa,true);}catch(VaultException ex)
+            try{await Sync(a,pa,0,"Work Laptop");}catch(VaultException ex)
             {
                 paused=ex.Message.Contains("paused",StringComparison.OrdinalIgnoreCase)&&
                     ex.Message.Contains("preserved",StringComparison.OrdinalIgnoreCase);
@@ -113,7 +134,7 @@ public static class AutomaticCloudSyncTests
                 throw new Exception("Sync suspension did not stop network snapshot work while preserving the local vault.");
             if(!server.Outcomes.Any(x=>x.Outcome=="failure"&&x.Error=="sync_suspended"))
                 throw new Exception("Opted-in suspended sync did not report its bounded failure code.");
-            Console.WriteLine("PASS automatic two-device sync, encrypted staging/merge, tamper rejection, opt-in telemetry, and paused preflight");
+            Console.WriteLine("PASS automatic multi-PC sync, device labels, encrypted staging/merge, tamper rejection, opt-in telemetry, and paused preflight");
         }
         finally { Directory.Delete(root, true); }
     }

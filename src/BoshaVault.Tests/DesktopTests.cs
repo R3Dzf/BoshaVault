@@ -15,14 +15,17 @@ public static class DesktopTests
         {
             string path = Path.Combine(folder, "desktop.json");
             Check(DesktopPreferences.Load(path).AutoLockMinutes == 2, "Missing preferences use secure auto-lock default");
-            new DesktopPreferences { AutoLockMinutes = 5, TrayTipShown = true, BrowserAutofillEnabled = false }.Save(path);
+            new DesktopPreferences { AutoLockMinutes = 5, TrayTipShown = true, BrowserAutofillEnabled = false, DeviceName = "  Work Laptop  " }.Save(path);
             var restored = DesktopPreferences.Load(path);
-            Check(restored.AutoLockMinutes == 5 && restored.TrayTipShown && !restored.BrowserAutofillEnabled, "Desktop preferences survive reopening");
+            Check(restored.AutoLockMinutes == 5 && restored.TrayTipShown && !restored.BrowserAutofillEnabled && restored.DeviceName == "Work Laptop", "Desktop preferences and PC label survive reopening");
             new DesktopPreferences { AutoLockMinutes = 1 }.Save(path);
             Check(DesktopPreferences.Load(path).AutoLockMinutes == 1 && Directory.GetFiles(folder).Length == 1, "Preference replacement is atomic and leaves no temporary files");
             string original = File.ReadAllText(path); bool refused = false;
             try { new DesktopPreferences { AutoLockMinutes = 0 }.Save(path); } catch (ArgumentException) { refused = true; }
             Check(refused && File.ReadAllText(path) == original, "Invalid auto-lock setting cannot overwrite saved preferences");
+            bool badNameRefused = false;
+            try { new DesktopPreferences { DeviceName = "Bad\nName" }.Save(path); } catch (ArgumentException) { badNameRefused = true; }
+            Check(badNameRefused && File.ReadAllText(path) == original, "Invalid PC label cannot overwrite saved preferences");
             foreach (string bad in new[] { "{bad", "{\"Version\":1,\"AutoLockMinutes\":999}", "{\"Version\":2,\"AutoLockMinutes\":10}", "{\"Version\":1,\"AutoLockMinutes\":10,\"unknown\":true}", new string('x', 4096) })
             { File.WriteAllText(path, bad); Check(DesktopPreferences.Load(path).AutoLockMinutes == 2, "Corrupt/unsupported preferences fall back to default"); }
 

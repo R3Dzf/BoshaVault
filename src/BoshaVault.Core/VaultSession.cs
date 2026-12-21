@@ -232,18 +232,25 @@ public sealed class VaultSession : IDisposable
         if (!CryptographicOperations.FixedTimeEquals(fileHash, SHA256.HashData(bytes))) throw new VaultException("The vault changed outside this session. Lock and reopen it.");
         return bytes;
     }
-    public static async Task<VaultSession> RestoreCloudNew(string path, byte[] bytes, string password, string deviceId)
+    public static Task<VaultSession> RestoreCloudNew(string path, byte[] bytes, string password, string deviceId) =>
+        RestoreCloudNew(path, [bytes], password, deviceId);
+
+    public static async Task<VaultSession> RestoreCloudNew(string path, IReadOnlyList<byte[]> snapshots, string password, string deviceId)
     {
         if (File.Exists(path)) throw new VaultException("A local vault already exists. Unlock it and connect that vault instead.");
+        if (snapshots == null || snapshots.Count is 0 or > 64)
+            throw new VaultException("No valid cloud snapshots were provided.");
         string staged = path + "." + Guid.NewGuid().ToString("N") + ".import";
         Directory.CreateDirectory(System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(path))!);
         try
         {
-            AtomicWrite(staged, bytes, null, false);
+            AtomicWrite(staged, snapshots[0], null, false);
             using (var checkedVault = await Open(staged, password, deviceId))
             {
                 var candidate = checkedVault.CloneData(); candidate.TrustedApps.Clear();
                 checkedVault.Commit(candidate, false);
+                if (snapshots.Count > 1)
+                    checkedVault.MergeCloudSnapshots(snapshots.Skip(1).ToList());
                 byte[] verified = checkedVault.ExportEncrypted();
                 try { AtomicWrite(path, verified, null, false); }
                 finally { CryptographicOperations.ZeroMemory(verified); }

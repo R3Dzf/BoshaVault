@@ -18,10 +18,20 @@ public sealed class DesktopPreferences
     public bool AnnouncementAlertsEnabled { get; set; }
     public List<string> SeenAnnouncementNotifications { get; set; } = [];
     public PasswordOptions Generator { get; set; } = new();
+    // Optional user-chosen label for this PC when cloud session visibility is opted in.
+    public string DeviceName { get; set; } = "";
     // Public hostnames only (no credentials). Stored locally, outside the encrypted vault.
     public List<DomainAliasGroup> DomainGroups { get; set; } = [];
     private static readonly JsonSerializerOptions Options = new() { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, MaxDepth = 8 };
     public static bool ValidTimeout(int minutes) => minutes is 1 or 2 or 5 or 10;
+    public static string NormalizeDeviceName(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return "";
+        string trimmed = value.Trim();
+        if (trimmed.Length > 64 || trimmed.Any(char.IsControl))
+            throw new ArgumentException("Use a short PC name up to 64 characters without control characters.");
+        return trimmed;
+    }
 
     public static DesktopPreferences Load(string path)
     {
@@ -38,6 +48,8 @@ public sealed class DesktopPreferences
             preferences.SeenAnnouncementNotifications = preferences.SeenAnnouncementNotifications
                 .Where(id => Guid.TryParseExact(id, "D", out _)).Distinct(StringComparer.Ordinal)
                 .Take(200).ToList();
+            try { preferences.DeviceName = NormalizeDeviceName(preferences.DeviceName); }
+            catch (ArgumentException) { preferences.DeviceName = ""; }
             try { OriginPolicy.ValidateGroups(preferences.DomainGroups); }
             catch (VaultException) { preferences.DomainGroups = []; }
             return preferences;
@@ -49,6 +61,7 @@ public sealed class DesktopPreferences
     {
         if (Version != 1 || !ValidTimeout(AutoLockMinutes)) throw new ArgumentException("Invalid desktop preferences.");
         PasswordGenerator.Validate(Generator);
+        DeviceName = NormalizeDeviceName(DeviceName);
         OriginPolicy.ValidateGroups(DomainGroups);
         if (SeenAnnouncementNotifications == null || SeenAnnouncementNotifications.Count > 200 ||
             SeenAnnouncementNotifications.Any(id => !Guid.TryParseExact(id, "D", out _)))

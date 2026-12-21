@@ -95,6 +95,38 @@ public sealed class DevicePairingTransport(HttpClient http, string accessToken)
         finally { CryptographicOperations.ZeroMemory(data); }
     }
 
+    public async Task<IReadOnlyList<Row>> ListWaiting(Guid owner, CancellationToken ct)
+    {
+        byte[] data = await Send(HttpMethod.Get, "?select=*&state=eq.waiting&order=created_at.desc&limit=5", null, ct);
+        try
+        {
+            using var doc = JsonDocument.Parse(data, new JsonDocumentOptions { MaxDepth = 4 });
+            JsonOptions.NoDuplicates(doc.RootElement);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array || doc.RootElement.GetArrayLength() > 5)
+                throw new VaultException("Invalid pairing relay response.");
+            var rows = new List<Row>();
+            foreach (var item in doc.RootElement.EnumerateArray())
+            {
+                var row = ReadRow(item);
+                if (row.OwnerId == owner && row.State == "waiting" && row.JoinerKey == null && row.Ciphertext == null)
+                    rows.Add(row);
+            }
+            return rows;
+        }
+        finally { CryptographicOperations.ZeroMemory(data); }
+    }
+
+    public async Task<Row> Request(DevicePairing joiner, Guid owner, string initiatorPublicKey, CancellationToken ct)
+    {
+        var row = ExactlyOne(await Send(HttpMethod.Patch,
+            $"?session_id=eq.{joiner.SessionId:D}&state=eq.waiting&select=*",
+            new { state = "requested", joiner_public_key = joiner.PublicKey }, ct));
+        if (row.OwnerId != owner || row.SessionId != joiner.SessionId || row.InitiatorKey != initiatorPublicKey ||
+            row.JoinerKey != joiner.PublicKey || row.Ciphertext != null || row.State != "requested")
+            throw new VaultException("Pairing request was not accepted or has already been claimed. Start Add a device again.");
+        return row;
+    }
+
     public async Task Approve(DevicePairing session, Guid owner, string recipientPublicKey, string payload, CancellationToken ct)
     {
         var row = ExactlyOne(await Send(HttpMethod.Patch,
@@ -103,6 +135,16 @@ public sealed class DevicePairingTransport(HttpClient http, string accessToken)
         if (row.OwnerId != owner || row.SessionId != session.SessionId || row.InitiatorKey != session.PublicKey ||
             row.JoinerKey != recipientPublicKey || row.Ciphertext != payload || row.State != "approved")
             throw new VaultException("Pairing was changed before approval. Start over.");
+    }
+
+    public async Task Complete(DevicePairing joiner, Guid owner, string initiatorPublicKey, CancellationToken ct)
+    {
+        var row = ExactlyOne(await Send(HttpMethod.Patch,
+            $"?session_id=eq.{joiner.SessionId:D}&state=eq.approved&select=*",
+            new { state = "completed" }, ct));
+        if (row.OwnerId != owner || row.SessionId != joiner.SessionId || row.InitiatorKey != initiatorPublicKey ||
+            row.JoinerKey != joiner.PublicKey || row.State != "completed")
+            throw new VaultException("Pairing completion could not be recorded.");
     }
 
     public async Task Cancel(Guid id, CancellationToken ct)
