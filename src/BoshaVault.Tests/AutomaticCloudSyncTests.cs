@@ -10,6 +10,8 @@ public static class AutomaticCloudSyncTests
     private sealed class Server : HttpMessageHandler
     {
         public readonly Dictionary<Guid, byte[]> Rows = [];
+        public readonly Dictionary<(Guid VaultSlot, Guid DeviceSlot), byte[]> ExtraSlots = [];
+        public Guid PrimaryVaultSlot;
         public readonly List<(string Outcome,long? Bytes,string? Error)> Outcomes = [];
         public readonly List<string> DisplayNames = [];
         public bool Suspended;
@@ -17,6 +19,7 @@ public static class AutomaticCloudSyncTests
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             string path=request.RequestUri!.AbsolutePath;
+            string query=request.RequestUri!.Query;
             if (request.Method == HttpMethod.Post && path.EndsWith("/rpc/lockvyn_cloud_sync_status",StringComparison.Ordinal))
             {
                 long bytes=Rows.Values.Sum(x=>(long)x.Length);
@@ -40,15 +43,41 @@ public static class AutomaticCloudSyncTests
                     result.GetProperty("p_error_code").ValueKind==JsonValueKind.Null?null:result.GetProperty("p_error_code").GetString()));
                 return new(HttpStatusCode.OK) { Content=new StringContent("true",Encoding.UTF8,"application/json") };
             }
+            if (request.Method == HttpMethod.Delete)
+            {
+                int vsIdx = query.IndexOf("vault_slot=eq.", StringComparison.Ordinal);
+                int dsIdx = query.IndexOf("device_slot=eq.", StringComparison.Ordinal);
+                if (vsIdx >= 0 && dsIdx >= 0)
+                {
+                    Guid vs = Guid.Parse(query.Substring(vsIdx + 14, 36));
+                    Guid ds = Guid.Parse(query.Substring(dsIdx + 15, 36));
+                    ExtraSlots.Remove((vs, ds));
+                }
+                return new(HttpStatusCode.OK) { Content = new StringContent("[]", Encoding.UTF8, "application/json") };
+            }
             if (request.Method == HttpMethod.Post)
             {
                 using var doc = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
                 var row = doc.RootElement;
+                PrimaryVaultSlot = row.GetProperty("vault_slot").GetGuid();
                 Rows[row.GetProperty("device_slot").GetGuid()] = Convert.FromBase64String(row.GetProperty("ciphertext_base64").GetString()!);
                 Uploads++;
                 return new(HttpStatusCode.Created) { Content = new StringContent("[]") };
             }
-            bool full = request.RequestUri!.Query.Contains("ciphertext_base64", StringComparison.Ordinal);
+            if (query.Contains("select=vault_slot", StringComparison.Ordinal))
+            {
+                var summary = Rows.Select(x => new Dictionary<string, string>
+                {
+                    ["vault_slot"] = PrimaryVaultSlot.ToString("D"),
+                    ["device_slot"] = x.Key.ToString("D")
+                }).Concat(ExtraSlots.Select(x => new Dictionary<string, string>
+                {
+                    ["vault_slot"] = x.Key.VaultSlot.ToString("D"),
+                    ["device_slot"] = x.Key.DeviceSlot.ToString("D")
+                })).ToArray();
+                return new(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(summary), Encoding.UTF8, "application/json") };
+            }
+            bool full = query.Contains("ciphertext_base64", StringComparison.Ordinal);
             if (full) Downloads++;
             var data = Rows.Select(x => new Dictionary<string, string>
             {
@@ -90,9 +119,22 @@ public static class AutomaticCloudSyncTests
             await Sync(b, pb, 1);
             if (!b.Data.Entries.Any(x => x.Title == "From Windows")) throw new Exception("Second device did not receive the new login.");
             byte[] unchanged = b.ExportEncrypted(); int uploads = server.Uploads, downloads = server.Downloads;
-            await Sync(b, pb, 1);
-            if (server.Uploads != uploads || server.Downloads != downloads || !unchanged.SequenceEqual(b.ExportEncrypted()))
-                throw new Exception("Unchanged vault triggered a download, upload, or encrypted rewrite.");
+            var cleanSync = await Sync(b, pb, 1);
+            if (cleanSync.AccountVaultSlotCount != 1 || server.Uploads != uploads || server.Downloads != downloads || !unchanged.SequenceEqual(b.ExportEncrypted()))
+                throw new Exception("Unchanged vault triggered a download, upload, encrypted rewrite, or wrong slot count.");
+            // Split cloud vault detection & cleanup:
+            Guid orphanSlot = Guid.NewGuid(), orphanDevice = Guid.NewGuid();
+            server.ExtraSlots[(orphanSlot, orphanDevice)] = new byte[160];
+            var splitSync = await Sync(b, pb, 1);
+            if (splitSync.AccountVaultSlotCount != 2)
+                throw new Exception("AutomaticCloudSync did not detect a second split cloud vault on the same account.");
+            var listedSlots = await transport.ListAccountVaultSlotsAsync();
+            if (listedSlots.Count != 2 || !listedSlots.ContainsKey(orphanSlot))
+                throw new Exception("ListAccountVaultSlotsAsync did not report both vault slots.");
+            await transport.DeleteSnapshotAsync(orphanSlot, orphanDevice);
+            var afterCleanup = await Sync(b, pb, 1);
+            if (afterCleanup.AccountVaultSlotCount != 1)
+                throw new Exception("AccountVaultSlotCount did not return to 1 after removing the orphaned split snapshot.");
             // Three simultaneous Windows PCs editing concurrently on the same cloud account:
             b.Upsert(new VaultEntry { Title = "From PC 2", Password = "synthetic-secret-PC2-1234" });
             c.Upsert(new VaultEntry { Title = "From PC 3", Password = "synthetic-secret-PC3-1234" });
@@ -134,7 +176,7 @@ public static class AutomaticCloudSyncTests
                 throw new Exception("Sync suspension did not stop network snapshot work while preserving the local vault.");
             if(!server.Outcomes.Any(x=>x.Outcome=="failure"&&x.Error=="sync_suspended"))
                 throw new Exception("Opted-in suspended sync did not report its bounded failure code.");
-            Console.WriteLine("PASS automatic multi-PC sync, device labels, encrypted staging/merge, tamper rejection, opt-in telemetry, and paused preflight");
+            Console.WriteLine("PASS automatic multi-PC sync, split-vault detection/cleanup, device labels, encrypted staging/merge, tamper rejection, opt-in telemetry, and paused preflight");
         }
         finally { Directory.Delete(root, true); }
     }

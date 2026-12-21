@@ -328,4 +328,46 @@ public sealed class SupabaseSnapshotTransport(HttpClient http, Uri projectUrl,
         }
         finally { CryptographicOperations.ZeroMemory(content); }
     }
+
+    /// <summary>Lists all distinct cloud vault slots belonging to the signed-in account so split vaults are detected.</summary>
+    public async Task<IReadOnlyDictionary<Guid, int>> ListAccountVaultSlotsAsync(CancellationToken ct = default)
+    {
+        using var req = await MakeRequest(HttpMethod.Get, "rest/v1/opaque_device_snapshots?select=vault_slot,device_slot&limit=64", ct);
+        using var res = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (!res.IsSuccessStatusCode) throw new VaultException("Cloud vault lookup was rejected.");
+        byte[] content = await SupabaseCloudAccount.ReadBounded(res.Content, 65536, ct);
+        try
+        {
+            using var json = JsonDocument.Parse(content, new JsonDocumentOptions { MaxDepth = 4 });
+            if (json.RootElement.ValueKind != JsonValueKind.Array || json.RootElement.GetArrayLength() > 64)
+                throw new VaultException("Invalid cloud vault summary.");
+            var slots = new Dictionary<Guid, int>();
+            foreach (JsonElement row in json.RootElement.EnumerateArray())
+            {
+                if (!row.TryGetProperty("vault_slot", out var slotProp) || slotProp.ValueKind != JsonValueKind.String)
+                    continue;
+                if (!Guid.TryParseExact(slotProp.GetString(), "D", out Guid slot) || slot == Guid.Empty)
+                    throw new VaultException("Invalid cloud vault identifier.");
+                slots[slot] = slots.TryGetValue(slot, out int count) ? count + 1 : 1;
+            }
+            return slots;
+        }
+        catch (Exception ex) when (ex is JsonException or FormatException or InvalidOperationException)
+        {
+            throw new VaultException("Invalid cloud vault summary.", ex);
+        }
+        finally { CryptographicOperations.ZeroMemory(content); }
+    }
+
+    public async Task DeleteSnapshotAsync(Guid vaultSlot, Guid deviceSlot, CancellationToken ct = default)
+    {
+        if (vaultSlot == Guid.Empty || deviceSlot == Guid.Empty)
+            throw new VaultException("Invalid cloud snapshot identifier.");
+        string uri = "rest/v1/opaque_device_snapshots?vault_slot=eq." + Uri.EscapeDataString(vaultSlot.ToString("D")) +
+            "&device_slot=eq." + Uri.EscapeDataString(deviceSlot.ToString("D"));
+        using var req = await MakeRequest(HttpMethod.Delete, uri, ct);
+        using var res = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (!res.IsSuccessStatusCode)
+            throw new VaultException("Old cloud snapshot could not be removed.");
+    }
 }

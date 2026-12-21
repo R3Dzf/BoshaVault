@@ -112,6 +112,33 @@ public static class CloudAccountTests
             await b.ChangePassword("synthetic long cloud master passphrase","another synthetic strong cloud passphrase");before=a.ExportEncrypted();
             await Reject(()=>{a.MergeCloudSnapshots([b.ExportEncrypted()]);return Task.CompletedTask;},"cloud key rotation fails closed and requires explicit local reconciliation");
             Check(a.ExportEncrypted().SequenceEqual(before),"cloud key mismatch cannot change the local vault");
+
+            // Split-vault unification: separate local vault unifies with primary vault, backs up old file, merges unique entries without duplicates.
+            string splitPath = Path.Combine(folder, "split.boshavault");
+            string splitDevice = Guid.NewGuid().ToString();
+            using var split = await VaultSession.Create(splitPath, "separate split local master passphrase", splitDevice);
+            split.AddFolder("SplitPCOnly");
+            split.Upsert(new VaultEntry { Title = "synthetic pc1 login", Password = "only-a-synthetic-password-pc1" });
+            split.Upsert(new VaultEntry { Title = "only on split pc", Username = "split-user", Password = "only-on-split-password-1234", Folder = "SplitPCOnly" });
+            byte[] splitOriginal = split.ExportEncrypted();
+            await Reject(() => VaultSession.SwitchToUnifiedCloudVaultAsync(splitPath, split, [snapA, remote], "wrong target passphrase 123456", splitDevice),
+                "unification with wrong target passphrase fails closed");
+            Check(File.ReadAllBytes(splitPath).SequenceEqual(splitOriginal), "failed unification leaves original split vault untouched");
+            var switched = await VaultSession.SwitchToUnifiedCloudVaultAsync(splitPath, split, [snapA, remote], "synthetic long cloud master passphrase", splitDevice);
+            try
+            {
+                Check(switched.Session.Data.VaultId == a.Data.VaultId, "unified vault adopts the primary cloud vault identity");
+                Check(switched.ImportedEntries == 1, "unification imports only unique active entries without duplicating identical logins");
+                Check(switched.Session.Data.Entries.Any(x => x.Title == "synthetic pc1 login") &&
+                    switched.Session.Data.Entries.Any(x => x.Title == "synthetic remote edit") &&
+                    switched.Session.Data.Entries.Any(x => x.Title == "only on split pc" && x.Folder == "SplitPCOnly") &&
+                    switched.Session.Data.Entries.Count == 3,
+                    "unified vault contains all target snapshots plus unique entries from the old split vault");
+                Check(File.Exists(switched.BackupPath), "unification saves an encrypted backup of the old local vault");
+                using var backup = await VaultSession.Open(switched.BackupPath, "separate split local master passphrase", Guid.NewGuid().ToString());
+                Check(backup.Data.Entries.Any(x => x.Title == "only on split pc"), "encrypted backup opens with the old passphrase and preserves old logins");
+            }
+            finally { switched.Session.Dispose(); }
         }
         finally{Directory.Delete(folder,true);profile.Clear();}
         Console.WriteLine($"RESULT: {passed} cloud account/pairing/atomic merge checks passed.");
