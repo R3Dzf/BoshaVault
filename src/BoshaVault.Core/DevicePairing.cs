@@ -30,6 +30,28 @@ public sealed class DevicePairing : IDisposable
         PublicKey = Convert.ToBase64String(ecdh.ExportSubjectPublicKeyInfo());
     }
 
+    private DevicePairing(Guid sessionId, DateTimeOffset expiresAt)
+    {
+        SessionId = sessionId;
+        ExpiresAt = expiresAt;
+        PublicKey = Convert.ToBase64String(ecdh.ExportSubjectPublicKeyInfo());
+    }
+
+    public static DevicePairing ForJoin(Guid sessionId, DateTimeOffset expiresAt, string initiatorPublicKey)
+    {
+        if (sessionId == Guid.Empty) throw new VaultException("Invalid pairing session.");
+        if (expiresAt <= DateTimeOffset.UtcNow || expiresAt > DateTimeOffset.UtcNow.AddMinutes(2).AddSeconds(45))
+            throw new VaultException("Pairing expired. Start Add a device again on your other computer.");
+        ValidatePublicKey(initiatorPublicKey);
+        var joiner = new DevicePairing(sessionId, expiresAt);
+        if (string.Equals(joiner.PublicKey, initiatorPublicKey, StringComparison.Ordinal))
+        {
+            joiner.Dispose();
+            throw new VaultException("Invalid device pairing key.");
+        }
+        return joiner;
+    }
+
     public string Invitation()
     {
         EnsureLive();
@@ -131,6 +153,40 @@ public sealed class DevicePairing : IDisposable
             CryptographicOperations.ZeroMemory(tag);
             CryptographicOperations.ZeroMemory(nonce);
             CryptographicOperations.ZeroMemory(key);
+        }
+    }
+
+    public string OpenPairing(string sealedResponse, string initiatorPublicKey)
+    {
+        EnsureLive();
+        if (used) throw new VaultException("This pairing session was already completed.");
+        if (sealedResponse is null || sealedResponse.Length is < 70 or > 4096)
+            throw new VaultException("Invalid encrypted pairing response.");
+        byte[] combined = [], key = [], plain = [];
+        try
+        {
+            combined = Convert.FromBase64String(sealedResponse);
+            if (combined.Length is < (12 + 16 + 100) or > 2048)
+                throw new VaultException("Invalid pairing response size.");
+            key = Derive(initiatorPublicKey, initiatorPublicKey, "AES");
+            int cipherLength = combined.Length - 12 - 16;
+            plain = new byte[cipherLength];
+            using (var aes = new AesGcm(key, 16))
+                aes.Decrypt(combined.AsSpan(0, 12), combined.AsSpan(12, cipherLength),
+                    combined.AsSpan(12 + cipherLength, 16), plain, AssociatedData(initiatorPublicKey, PublicKey));
+            string code = Encoding.UTF8.GetString(plain);
+            if (!code.StartsWith("BVCLOUD1:", StringComparison.Ordinal) || code.Length > 1024)
+                throw new VaultException("Invalid vault pairing payload.");
+            used = true;
+            return code;
+        }
+        catch (Exception ex) when (ex is FormatException or CryptographicException)
+        { throw new VaultException("Device pairing authentication failed; restart pairing.", ex); }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(key);
+            CryptographicOperations.ZeroMemory(combined);
+            CryptographicOperations.ZeroMemory(plain);
         }
     }
 

@@ -12,7 +12,8 @@ namespace BoshaVault.Windows;
 /// <summary>Explicit approval screen: never display or copy the recovery key.</summary>
 internal static class DevicePairingWindow
 {
-    public static async Task Show(MainWindow owner, CloudProfile profile, SupabaseCloudAccount.Session signedIn, CancellationToken outer)
+    public static async Task Show(MainWindow owner, CloudProfile profile, SupabaseCloudAccount.Session signedIn,
+        CancellationToken outer, Action<string>? copy = null)
     {
         profile.Validate(profile.VaultId);
         if (profile.OwnerId != signedIn.OwnerId) throw new VaultException("Cloud account changed. Sign in again.");
@@ -23,11 +24,12 @@ internal static class DevicePairingWindow
         var relay = new DevicePairingTransport(http, signedIn.AccessToken);
         await relay.Create(ecdh, profile.OwnerId, cancel.Token);
 
-        var d = new FormDialog(owner, "Add a device · secure pairing", 490);
-        var status = new TextBlock { TextWrapping = TextWrapping.Wrap, Text = "Waiting for your phone to scan…", Margin = new Thickness(0, 8, 0, 10) };
-        d.Label("On your phone choose Connect to my PC and scan this temporary QR. Both devices may use different networks.");
-        var qr = new Image { Width = 236, Height = 236, Margin = new Thickness(0, 8, 0, 8) };
-        byte[] png = PairingQr.Render(ecdh.Invitation());
+        var d = new FormDialog(owner, "Add a device · secure pairing", 500);
+        var status = new TextBlock { TextWrapping = TextWrapping.Wrap, Text = "Waiting for your other PC or phone…", Margin = new Thickness(0, 8, 0, 10) };
+        d.Label("• Another Windows PC: choose Connect to another PC or cloud and sign in — it finds this window automatically.\n• Android phone: choose Connect to my PC and scan this temporary QR.\nBoth devices can stay signed in at the same time on any network.");
+        var qr = new Image { Width = 228, Height = 228, Margin = new Thickness(0, 8, 0, 8) };
+        string invitation = ecdh.Invitation();
+        byte[] png = PairingQr.Render(invitation);
         try
         {
             using var stream = new MemoryStream(png);
@@ -37,15 +39,29 @@ internal static class DevicePairingWindow
         }
         finally { CryptographicOperations.ZeroMemory(png); }
         d.Body.Children.Add(qr);
-        d.Label("This QR contains a temporary public key, NOT your permanent vault recovery key. Expires in two minutes.");
+        Button? copyCodeButton = null;
+        if (copy != null)
+        {
+            copyCodeButton = d.Action("Copy temporary pairing code (optional)", () =>
+            {
+                copy(invitation);
+                status.Text = "Temporary two-minute pairing code copied (no recovery key included). Clipboard clears in 20 seconds.";
+            }, false, inBody: true);
+        }
+        d.Label("This QR and code contain only a temporary public key — NOT your permanent vault recovery key. Expires in two minutes.");
         var sas = new TextBlock { FontSize = 28, FontWeight = FontWeights.Bold, Margin = new Thickness(0, 7, 0, 9), Text = "••• •••", TextAlignment = TextAlignment.Center };
         d.Body.Children.Add(sas);
-        var confirm = new CheckBox { Content = "I checked that all six digits match the number on my phone.", IsChecked = false, Margin = new Thickness(0, 0, 0, 10) };
+        var confirm = new CheckBox { Content = "I checked that all six digits match the number on my other device.", IsChecked = false, Margin = new Thickness(0, 0, 0, 10) };
         d.Body.Children.Add(confirm);
         d.Body.Children.Add(status);
         string? joined = null;
         bool closed = false, approved = false, polling = false;
         Button? approve = null;
+        void HideInviteControls()
+        {
+            qr.Visibility = Visibility.Collapsed;
+            if (copyCodeButton != null) copyCodeButton.Visibility = Visibility.Collapsed;
+        }
         approve = d.Action("Approve this device", async () =>
         {
             if (approved || joined == null) return;
@@ -64,8 +80,8 @@ internal static class DevicePairingWindow
                 string payload = ecdh.SealPairing(CloudPairing.Encode(profile), joined);
                 await relay.Approve(ecdh, profile.OwnerId, joined, payload, cancel.Token);
                 approved = true;
-                qr.Visibility = Visibility.Collapsed;
-                status.Text = "Approved. Waiting for your phone to decrypt and finish pairing…";
+                HideInviteControls();
+                status.Text = "Approved. Waiting for your other device to decrypt and finish pairing…";
             }
             catch (Exception ex) when (ex is VaultException or HttpRequestException or IOException or CryptographicException or OperationCanceledException)
             { status.Text = ex is VaultException ? ex.Message : "Connection failed. Restart secure pairing."; }
@@ -78,8 +94,8 @@ internal static class DevicePairingWindow
             if (closed || polling) return;
             if (DateTimeOffset.UtcNow >= ecdh.ExpiresAt)
             {
-                timer.Stop(); approve.IsEnabled = false; qr.Visibility = Visibility.Collapsed;
-                status.Text = approved ? "Pairing window expired. Check your phone for completion." : "Pairing expired. Close and choose Add device again.";
+                timer.Stop(); approve.IsEnabled = false; HideInviteControls();
+                status.Text = approved ? "Pairing window expired. Check your other device for completion." : "Pairing expired. Close and choose Add new device again.";
                 return;
             }
             polling = true;
@@ -97,12 +113,12 @@ internal static class DevicePairingWindow
                     sas.Text = string.Format("{0} {1}", ecdh.SecurityCode(joined!, ecdh.PublicKey)[..3],
                         ecdh.SecurityCode(joined!, ecdh.PublicKey)[3..]);
                     approve.IsEnabled = true;
-                    status.Text = "Compare these six digits with your phone. Approve ONLY when they match.";
+                    status.Text = "Compare these six digits with your other device. Approve ONLY when they match.";
                 }
                 else if (row.State == "completed")
                 {
-                    timer.Stop(); status.Text = "Device connected. Your phone can now sync encrypted changes.";
-                    approve.IsEnabled = false; qr.Visibility = Visibility.Collapsed;
+                    timer.Stop(); status.Text = "Device connected! Both devices can now sync encrypted changes at the same time.";
+                    approve.IsEnabled = false; HideInviteControls();
                 }
                 else if (row.State == "cancelled")
                 {

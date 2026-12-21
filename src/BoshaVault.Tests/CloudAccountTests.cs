@@ -53,7 +53,7 @@ public static class CloudAccountTests
         await Reject(()=>{CloudPairing.Decode(code,Guid.NewGuid(),owner);return Task.CompletedTask;},"cloud pairing refuses replacing an unrelated local vault");
         await Reject(()=>{CloudPairing.Decode(code,vault,Guid.NewGuid());return Task.CompletedTask;},"cloud pairing refuses a different signed-in account");
         using (var inviter = new DevicePairing())
-        using (var phone = new DevicePairing())
+        using (var joiner = DevicePairing.ForJoin(inviter.SessionId, inviter.ExpiresAt, inviter.PublicKey))
         {
             string invite = inviter.Invitation();
             var scanned = DevicePairing.ParseInvitation(invite);
@@ -61,33 +61,152 @@ public static class CloudAccountTests
                 !invite.Contains(profile.RecoveryKey, StringComparison.Ordinal) &&
                 !invite.Contains("BVCLOUD1:", StringComparison.Ordinal),
                 "temporary QR identifies only an expiring public-key session and no vault secrets");
-            var sas = inviter.SecurityCode(phone.PublicKey, inviter.PublicKey);
-            Check(sas.Length == 6 && sas.All(char.IsAsciiDigit),
-                "short authentication code is six decimal digits, derived from ECDH");
-            string sealedPairing = inviter.SealPairing(code, phone.PublicKey);
+            var hostSas = inviter.SecurityCode(joiner.PublicKey, inviter.PublicKey);
+            var joinSas = joiner.SecurityCode(inviter.PublicKey, inviter.PublicKey);
+            Check(hostSas.Length == 6 && hostSas.All(char.IsAsciiDigit) && hostSas == joinSas,
+                "short authentication code is six identical decimal digits on both PCs, derived from ECDH");
+            string sealedPairing = inviter.SealPairing(code, joiner.PublicKey);
             Check(sealedPairing.Length > 120 && !sealedPairing.Contains(profile.RecoveryKey),
                 "cloud recovery key is transferred only in authenticated ciphertext after approval");
-            await Reject(() => { inviter.SealPairing(code, phone.PublicKey); return Task.CompletedTask; },
+            byte[] tamperedBytes = Convert.FromBase64String(sealedPairing);
+            tamperedBytes[^1] ^= 1;
+            await Reject(() => { joiner.OpenPairing(Convert.ToBase64String(tamperedBytes), inviter.PublicKey); return Task.CompletedTask; },
+                "tampered pairing ciphertext is rejected by joiner PC");
+            using (var mitm = new DevicePairing())
+            {
+                await Reject(() => { joiner.OpenPairing(sealedPairing, mitm.PublicKey); return Task.CompletedTask; },
+                    "pairing ciphertext fails authentication when initiator public key does not match");
+            }
+            string openedCode = joiner.OpenPairing(sealedPairing, inviter.PublicKey);
+            Check(openedCode == code, "joiner PC decrypts the approved cloud pairing payload end-to-end");
+            await Reject(() => { joiner.OpenPairing(sealedPairing, inviter.PublicKey); return Task.CompletedTask; },
+                "joiner PC refuses reusing a completed pairing session");
+            await Reject(() => { inviter.SealPairing(code, joiner.PublicKey); return Task.CompletedTask; },
                 "approved device pairing cannot release the recovery key twice");
             await Reject(() => { DevicePairing.ParseInvitation("BVPAIR2:invalid"); return Task.CompletedTask; },
                 "invalid temporary QR rejected");
             await Reject(() => { DevicePairing.ValidatePublicKey("invalid"); return Task.CompletedTask; },
                 "invalid ECDH public key rejected");
+            await Reject(() => { DevicePairing.ForJoin(inviter.SessionId, DateTimeOffset.UtcNow.AddSeconds(-5), inviter.PublicKey); return Task.CompletedTask; },
+                "expired pairing session rejected by ForJoin");
         }
+        await VerifyPairingRelayLifecycle(owner, code, Check);
         string folder=Path.Combine(Path.GetTempPath(),"bv-cloud-batch-"+Guid.NewGuid());Directory.CreateDirectory(folder);
         try
         {
             using var a=await VaultSession.Create(folder+"/a","synthetic long cloud master passphrase",Guid.NewGuid().ToString());
             File.Copy(folder+"/a",folder+"/b");using var b=await VaultSession.Open(folder+"/b","synthetic long cloud master passphrase",Guid.NewGuid().ToString());
-            b.Upsert(new VaultEntry{Title="synthetic remote edit",Password="only-a-synthetic-password"});byte[] remote=b.ExportEncrypted(),before=a.ExportEncrypted();
+            a.Upsert(new VaultEntry{Title="synthetic pc1 login",Password="only-a-synthetic-password-pc1"});
+            b.Upsert(new VaultEntry{Title="synthetic remote edit",Password="only-a-synthetic-password"});
+            byte[] snapA=a.ExportEncrypted(), remote=b.ExportEncrypted(), before=a.ExportEncrypted();
+            using (var c = await VaultSession.RestoreCloudNew(folder+"/c", [snapA, remote], "synthetic long cloud master passphrase", Guid.NewGuid().ToString()))
+            {
+                Check(c.Data.Entries.Any(x => x.Title == "synthetic pc1 login") &&
+                    c.Data.Entries.Any(x => x.Title == "synthetic remote edit") &&
+                    c.Data.Entries.Count == 2,
+                    "new PC initial cloud restore atomically merges snapshots from all existing devices");
+            }
             await Reject(()=>{a.MergeCloudSnapshots([remote,new byte[200]]);return Task.CompletedTask;},"invalid later cloud snapshot aborts the whole local merge batch");
-            Check(a.ExportEncrypted().SequenceEqual(before)&&a.Data.Entries.Count==0,"failed cloud batch leaves local encrypted file unchanged");
-            a.MergeCloudSnapshots([remote]);Check(a.Data.Entries.Count==1,"validated cloud batch merges remote entries in one local commit");
+            Check(a.ExportEncrypted().SequenceEqual(before)&&a.Data.Entries.Count==1,"failed cloud batch leaves local encrypted file unchanged");
+            a.MergeCloudSnapshots([remote]);Check(a.Data.Entries.Count==2,"validated cloud batch merges remote entries in one local commit");
             await b.ChangePassword("synthetic long cloud master passphrase","another synthetic strong cloud passphrase");before=a.ExportEncrypted();
             await Reject(()=>{a.MergeCloudSnapshots([b.ExportEncrypted()]);return Task.CompletedTask;},"cloud key rotation fails closed and requires explicit local reconciliation");
             Check(a.ExportEncrypted().SequenceEqual(before),"cloud key mismatch cannot change the local vault");
         }
         finally{Directory.Delete(folder,true);profile.Clear();}
         Console.WriteLine($"RESULT: {passed} cloud account/pairing/atomic merge checks passed.");
+    }
+
+    private sealed class PairingRelayHandler : HttpMessageHandler
+    {
+        private readonly Dictionary<Guid, Dictionary<string, object?>> rows = [];
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            string query = request.RequestUri!.Query;
+            if (request.Method == HttpMethod.Post)
+            {
+                using var doc = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
+                var r = doc.RootElement;
+                Guid id = r.GetProperty("session_id").GetGuid();
+                var row = new Dictionary<string, object?>
+                {
+                    ["session_id"] = id.ToString("D"),
+                    ["owner_id"] = r.GetProperty("owner_id").GetGuid().ToString("D"),
+                    ["initiator_public_key"] = r.GetProperty("initiator_public_key").GetString(),
+                    ["joiner_public_key"] = null,
+                    ["sealed_pairing"] = null,
+                    ["state"] = "waiting",
+                    ["expires_at"] = DateTimeOffset.UtcNow.AddMinutes(2).ToString("O")
+                };
+                rows[id] = row;
+                return new(HttpStatusCode.Created) { Content = new StringContent(JsonSerializer.Serialize(new[] { row }), Encoding.UTF8, "application/json") };
+            }
+            if (request.Method == HttpMethod.Get)
+            {
+                IEnumerable<Dictionary<string, object?>> match = rows.Values;
+                if (query.Contains("state=eq.waiting", StringComparison.Ordinal))
+                    match = match.Where(x => (string?)x["state"] == "waiting");
+                int idx = query.IndexOf("session_id=eq.", StringComparison.Ordinal);
+                if (idx >= 0)
+                {
+                    Guid id = Guid.Parse(query.Substring(idx + 14, 36));
+                    match = rows.TryGetValue(id, out var found) ? [found] : [];
+                }
+                return new(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(match.ToArray()), Encoding.UTF8, "application/json") };
+            }
+            if (request.Method == HttpMethod.Patch)
+            {
+                int idx = query.IndexOf("session_id=eq.", StringComparison.Ordinal);
+                Guid id = Guid.Parse(query.Substring(idx + 14, 36));
+                using var doc = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
+                if (!rows.TryGetValue(id, out var row))
+                    return new(HttpStatusCode.OK) { Content = new StringContent("[]", Encoding.UTF8, "application/json") };
+                string current = (string)row["state"]!;
+                if (query.Contains("state=eq.waiting", StringComparison.Ordinal) && current != "waiting")
+                    return new(HttpStatusCode.OK) { Content = new StringContent("[]", Encoding.UTF8, "application/json") };
+                if (query.Contains("state=eq.requested", StringComparison.Ordinal) && current != "requested")
+                    return new(HttpStatusCode.OK) { Content = new StringContent("[]", Encoding.UTF8, "application/json") };
+                if (query.Contains("state=eq.approved", StringComparison.Ordinal) && current != "approved")
+                    return new(HttpStatusCode.OK) { Content = new StringContent("[]", Encoding.UTF8, "application/json") };
+                foreach (var prop in doc.RootElement.EnumerateObject())
+                    row[prop.Name] = prop.Value.ValueKind == JsonValueKind.Null ? null : prop.Value.GetString();
+                return new(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(new[] { row }), Encoding.UTF8, "application/json") };
+            }
+            if (request.Method == HttpMethod.Delete)
+            {
+                int idx = query.IndexOf("session_id=eq.", StringComparison.Ordinal);
+                Guid id = Guid.Parse(query.Substring(idx + 14, 36));
+                rows.Remove(id);
+                return new(HttpStatusCode.OK) { Content = new StringContent("[]", Encoding.UTF8, "application/json") };
+            }
+            return new(HttpStatusCode.BadRequest);
+        }
+    }
+
+    private static async Task VerifyPairingRelayLifecycle(Guid owner, string bvcloudCode, Action<bool, string> check)
+    {
+        var handler = new PairingRelayHandler();
+        using var http = new HttpClient(handler);
+        var hostRelay = new DevicePairingTransport(http, "synthetic-host-jwt-0123456789");
+        var joinerRelay = new DevicePairingTransport(http, "synthetic-joiner-jwt-0123456789");
+        using var host = new DevicePairing();
+        await hostRelay.Create(host, owner, CancellationToken.None);
+        var waiting = await joinerRelay.ListWaiting(owner, CancellationToken.None);
+        check(waiting.Count == 1 && waiting[0].SessionId == host.SessionId && waiting[0].InitiatorKey == host.PublicKey,
+            "second PC discovers the waiting pairing session automatically without QR or copy-paste");
+        using var joiner = DevicePairing.ForJoin(waiting[0].SessionId, waiting[0].Expires, waiting[0].InitiatorKey);
+        await joinerRelay.Request(joiner, owner, waiting[0].InitiatorKey, CancellationToken.None);
+        var requested = await hostRelay.Read(host.SessionId, CancellationToken.None);
+        check(requested?.State == "requested" && requested.JoinerKey == joiner.PublicKey &&
+            host.SecurityCode(requested.JoinerKey!, host.PublicKey) == joiner.SecurityCode(waiting[0].InitiatorKey, waiting[0].InitiatorKey),
+            "host PC receives joiner public key and both PCs compute the same six-digit SAS");
+        string sealedPayload = host.SealPairing(bvcloudCode, requested!.JoinerKey!);
+        await hostRelay.Approve(host, owner, requested.JoinerKey!, sealedPayload, CancellationToken.None);
+        var approved = await joinerRelay.Read(joiner.SessionId, CancellationToken.None);
+        string decrypted = joiner.OpenPairing(approved!.Ciphertext!, waiting[0].InitiatorKey);
+        await joinerRelay.Complete(joiner, owner, waiting[0].InitiatorKey, CancellationToken.None);
+        var completed = await hostRelay.Read(host.SessionId, CancellationToken.None);
+        check(decrypted == bvcloudCode && completed?.State == "completed",
+            "full PC-to-PC relay handshake completes and delivers the encrypted pairing payload");
     }
 }

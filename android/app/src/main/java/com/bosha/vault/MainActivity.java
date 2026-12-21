@@ -17,6 +17,7 @@ import android.view.autofill.AutofillManager;
 import android.widget.*;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.Consumer;
@@ -137,7 +138,7 @@ public final class MainActivity extends Activity {
         root.addView(Ui.button(this,"Import encrypted vault",false,this::chooseImport));
         root.addView(Ui.button(this,"Check for app updates",false,this::appUpdates));
         if(!exists)root.addView(Ui.button(this,"Receive from your Windows app",false,()->showPairing(false)));
-        if(!exists)root.addView(Ui.button(this,"Connect to my PC · secure QR",false,()->connectToPc("")));
+        if(!exists)root.addView(Ui.button(this,"Connect to another device · PC or phone",false,()->connectToPc("")));
         if(!exists)root.addView(Ui.button(this,"Restore from cloud · legacy recovery code",false,()->joinCloud("")));
         Ui.gap(root,16);String installedVersion="";try{installedVersion=AndroidUpdater.installed(this).versionName;}catch(Exception ignored){}
         root.addView(Ui.text(this,"Lockvyn v"+installedVersion+" · works offline\nA lost passphrase cannot be reset. Keep an encrypted backup.",11,Ui.MUTED,false));
@@ -319,8 +320,13 @@ public final class MainActivity extends Activity {
         if(connected)card.addView(Ui.text(this,last.isEmpty()?"No successful sync yet.":"Last synced: "+last,12,Ui.MUTED,false));
         b.addView(card);
         b.addView(Ui.button(this,"Cloud Sync · status & sync now",true,()->{if(hub[0]!=null)hub[0].dismiss();cloud();}));
-        b.addView(Ui.button(this,"Add new device · scan secure QR",false,()->{if(hub[0]!=null)hub[0].dismiss();connectToPc("");}));
-        b.addView(Ui.text(this,"On Windows choose Sync & Devices → Add new device. Scan the temporary QR, compare six digits and approve on the PC.",12,Ui.MUTED,false));
+        if(connected){
+            b.addView(Ui.button(this,"Add new device · PC or phone",false,()->{if(hub[0]!=null)hub[0].dismiss();approveNewDevice();}));
+            b.addView(Ui.text(this,"Approve another Windows PC or Android phone right from this phone — compare six digits and approve. All devices stay signed in and synced together.",12,Ui.MUTED,false));
+        }else{
+            b.addView(Ui.button(this,"Connect to another device · PC or phone",false,()->{if(hub[0]!=null)hub[0].dismiss();connectToPc("");}));
+            b.addView(Ui.text(this,"On your already connected PC or phone open Sync & Devices → Add new device, then sign in here (no QR scan needed, or scan its QR).",12,Ui.MUTED,false));
+        }
         LinearLayout advanced=Ui.column(this);advanced.setVisibility(View.GONE);
         advanced.addView(Ui.button(this,"Transfer over private Wi-Fi (offline)",false,()->{if(hub[0]!=null)hub[0].dismiss();showPairing(true);}));
         advanced.addView(Ui.text(this,"Only use offline Wi-Fi transfer when cloud sync is unavailable. Your vault remains encrypted during transfer.",12,Ui.MUTED,false));
@@ -564,26 +570,26 @@ public final class MainActivity extends Activity {
                 :"";
                 status.setText("Synced successfully. "+conflicts[0]+" conflict copies kept."+listing);renderList();});})));
             b.addView(Ui.button(this,"Support tickets",false,()->supportTickets(client,profile,store,status)));
-            b.addView(Ui.button(this,"Connect to my PC · secure QR",false,()->{d.dismiss();connectToPc("");}));
+            b.addView(Ui.button(this,"Add new device · PC or phone",true,()->{d.dismiss();approveNewDevice();}));
             LinearLayout advancedCloud=Ui.column(this);advancedCloud.setVisibility(View.GONE);
             b.addView(Ui.button(this,"Security & advanced cloud options ▾",false,()->advancedCloud.setVisibility(
                 advancedCloud.getVisibility()==View.GONE?View.VISIBLE:View.GONE)));
             b.addView(advancedCloud);
             advancedCloud.addView(Ui.button(this,"Cloud account security · 2FA",false,()->cloudRefresh(client,profile,store,status,signedIn->cloudSecurity(client,signedIn,profile,store))));
             advancedCloud.addView(Ui.button(this,"Copy legacy recovery code · keep private",false,()->{try{copy(CloudSnapshot.pairing(profile));status.setText("Permanent cloud recovery key copied; keep private. The clipboard clears in 20 seconds.");}catch(Exception e){Ui.error(this,e);}}));
-            advancedCloud.addView(Ui.text(this,"This legacy recovery code contains a permanent key. Normally use secure QR pairing instead.",12,Ui.MUTED,false));
-            advancedCloud.addView(Ui.button(this,"Disconnect this device",false,()->new AlertDialog.Builder(this).setTitle("Disconnect cloud?").setMessage("Keep your local vault and encrypted cloud backups, and sign out this cloud session? Keep your connection code on another trusted device first.").setNegativeButton("Cancel",null).setPositiveButton("Disconnect",(x,y)->cloudRefresh(client,profile,store,status,signedIn->cloudTask(status,()->client.signOut(signedIn,store),()->{d.dismiss();toast("Cloud session signed out. Previously issued access tokens expire normally. Local vault unchanged.");}))).show()));
-            advancedCloud.addView(Ui.button(this,"Forget local cloud settings (offline)",false,()->new AlertDialog.Builder(this).setTitle("Forget cloud settings?").setMessage("This forgets your recovery key and saved sign-in on this phone. It does not revoke server sessions or remove cloud backups. Keep your code elsewhere first.").setNegativeButton("Cancel",null).setPositiveButton("Forget",(x,y)->cloudTask(status,store::forget,()->{d.dismiss();toast("Local settings forgotten; server session not revoked.");})).show()));
+            advancedCloud.addView(Ui.text(this,"This legacy recovery code contains a permanent key. Normally use Add new device instead.",12,Ui.MUTED,false));
+            advancedCloud.addView(Ui.button(this,"Disconnect this device",false,()->new AlertDialog.Builder(this).setTitle("Disconnect cloud?").setMessage("Keep your local vault and encrypted cloud backups, and sign out this cloud session? Keep another connected device or your recovery code first.").setNegativeButton("Cancel",null).setPositiveButton("Disconnect",(x,y)->cloudRefresh(client,profile,store,status,signedIn->cloudTask(status,()->client.signOut(signedIn,store),()->{d.dismiss();toast("Cloud session signed out. Previously issued access tokens expire normally. Local vault unchanged.");}))).show()));
+            advancedCloud.addView(Ui.button(this,"Forget local cloud settings (offline)",false,()->new AlertDialog.Builder(this).setTitle("Forget cloud settings?").setMessage("This forgets your recovery key and saved sign-in on this phone. It does not revoke server sessions or remove cloud backups. Keep another connected device or your recovery code first.").setNegativeButton("Cancel",null).setPositiveButton("Forget",(x,y)->cloudTask(status,store::forget,()->{d.dismiss();toast("Local settings forgotten; server session not revoked.");})).show()));
         }else{
-            b.addView(Ui.text(this,"Create a Lockvyn cloud account here with your own email. Each person uses their own account; sign in with that same account on your own devices.",13,Ui.MUTED,false));
+            b.addView(Ui.text(this,"Create a Lockvyn cloud account here with your own email. Use that same account on all of your Windows PCs and phones at the same time.",13,Ui.MUTED,false));
             b.addView(Ui.text(this,"Your offline vault needs no account. The cloud password is separate from your master passphrase.",12,Ui.MUTED,false));
             EditText email=Ui.field(b,"Cloud account email","",false,320),password=Ui.field(b,"Separate cloud password (16+ characters)","",true,1024);
             email.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
             LinearLayout accountAdvanced=Ui.column(this);accountAdvanced.setVisibility(View.GONE);
             EditText code=Ui.field(accountAdvanced,"Other device's cloud recovery code · advanced","",true,1024);
             EditText confirmation=Ui.field(accountAdvanced,"Email confirmation code (if shown in your email)","",true,10);confirmation.setInputType(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_VARIATION_PASSWORD);
-            b.addView(Ui.text(this,"First device: create and confirm a cloud account, then start a new cloud vault. To join this vault from a connected PC, choose Connect to my PC and scan its temporary QR.",12,Ui.MUTED,false));
-            b.addView(Ui.button(this,"Connect to my PC · scan secure QR",true,()->{d.dismiss();connectToPc("");}));
+            b.addView(Ui.text(this,"First device: create and confirm a cloud account, then start a new cloud vault. To join from another connected PC or phone, open Add new device there and tap Connect below.",12,Ui.MUTED,false));
+            b.addView(Ui.button(this,"Connect to another device · PC or phone",true,()->{d.dismiss();connectToPc("");}));
             b.addView(Ui.button(this,"Create cloud account",false,()->{String secret=password.getText().toString(),address=email.getText().toString().trim();password.setText("");cloudTask(status,()->client.signUp(address,secret),()->status.setText("Confirm the account using your email, then sign in below. Local vault unchanged."));}));
             accountAdvanced.addView(Ui.button(this,"Resend confirmation email",false,()->{String address=email.getText().toString().trim();cloudTask(status,()->client.resendConfirmation(address),()->status.setText("If the account is awaiting confirmation, check your email including Spam. Wait at least 60 seconds before requesting another message."));}));
             accountAdvanced.addView(Ui.button(this,"Confirm email code",false,()->{String digits=confirmation.getText().toString().trim(),address=email.getText().toString().trim();confirmation.setText("");cloudTask(status,()->client.auth.verifyEmail(address,digits),()->status.setText("Email confirmed. Enter your cloud password and sign in below. 2FA is checked separately."));}));
@@ -602,75 +608,226 @@ public final class MainActivity extends Activity {
         }
         Ui.gap(b,12);b.addView(status);
     }
-    /** Guided, authenticated, user-approved pairing; no recovery key in the QR. */
+    /** Approver mode on Android: any connected phone can approve another Windows PC or Android phone. */
+    private void approveNewDevice(){
+        if(!engine.isOpen()||busy)return;
+        CloudSettingsStore store=new CloudSettingsStore(this);
+        final JSONObject profile;
+        try{
+            profile=store.load(engine.snapshot().getString("vaultId"));
+            if(profile==null){toast("Connect cloud sync on this phone first.");return;}
+        }catch(Exception e){Ui.error(this,e);return;}
+        int stamp=epoch;cloudOpen=true;
+        CloudClient client=new CloudClient(()->{if(!active||stamp!=epoch||!engine.isOpen())throw new IOException("Pairing was interrupted.");},getPackageVersion());
+        LinearLayout b=Ui.column(this);
+        b.addView(Ui.text(this,"• Another Windows PC or phone: choose Connect to another device and sign in — it finds this phone automatically.\n• Or scan this temporary QR on another phone.\nAll your PCs and phones stay signed in and synced at the same time.",13,Ui.MUTED,false));
+        final android.graphics.Bitmap[] bitmap={null};
+        android.widget.ImageView qrView=new android.widget.ImageView(this);
+        qrView.setVisibility(View.GONE);
+        LinearLayout.LayoutParams qrParams=new LinearLayout.LayoutParams(Ui.dp(this,220),Ui.dp(this,220));
+        qrParams.gravity=Gravity.CENTER_HORIZONTAL;
+        b.addView(qrView,qrParams);
+        final String[] inviteCode={""};
+        Button copyBtn=Ui.button(this,"Copy temporary pairing code (optional)",false,()->{
+            if(!inviteCode[0].isEmpty()){copy(inviteCode[0]);}
+        });
+        copyBtn.setVisibility(View.GONE);
+        b.addView(copyBtn);
+        b.addView(Ui.text(this,"This QR and code contain only a temporary public key — NOT your permanent vault recovery key. Expires in two minutes.",12,Ui.MUTED,false));
+        TextView sasText=Ui.text(this,"••• •••",28,Ui.INK,true);
+        sasText.setGravity(Gravity.CENTER);b.addView(sasText);
+        CheckBox confirm=check(b,"I checked that all six digits match the number on my other device.",false);
+        TextView status=Ui.text(this,"Starting secure pairing session…",13,Ui.MUTED,false);
+        b.addView(status);
+        final DevicePairing[] host={null};
+        final CloudAuth.Session[] signed={null};
+        final String[] joinedKey={null};
+        final boolean[] approved={false},closed={false};
+        final Button[] approveBtn={null};
+        final Runnable[] poll={null};
+        Runnable hideInvite=()->{
+            qrView.setVisibility(View.GONE);
+            copyBtn.setVisibility(View.GONE);
+        };
+        approveBtn[0]=Ui.button(this,"Approve this device",true,()->{
+            if(approved[0]||joinedKey[0]==null||host[0]==null||signed[0]==null)return;
+            if(!confirm.isChecked()){status.setText("Compare both displayed numbers before approving. Never approve a mismatched code.");return;}
+            approveBtn[0].setEnabled(false);
+            cloudTask(status,()->{
+                JSONObject fresh=client.pairingRead(host[0],signed[0]);
+                if(!fresh.getString("state").equals("requested")||!fresh.getString("joiner_public_key").equals(joinedKey[0]))
+                    throw new Exception("The pairing request changed. Restart pairing.");
+                String sealed=host[0].seal(CloudSnapshot.pairing(profile),joinedKey[0]);
+                client.pairingApprove(host[0],signed[0],joinedKey[0],sealed);
+                approved[0]=true;
+            },()->{
+                hideInvite.run();
+                status.setText("Approved. Waiting for your other device to finish connecting…");
+                if(poll[0]!=null)handler.postDelayed(poll[0],2000);
+            });
+        });
+        approveBtn[0].setEnabled(false);
+        b.addView(approveBtn[0]);
+        AlertDialog d=dialog("Add new device · PC or phone",b);
+        b.addView(Ui.button(this,"Close",false,d::dismiss));
+        poll[0]=new Runnable(){public void run(){
+            if(closed[0]||!d.isShowing()||host[0]==null||signed[0]==null)return;
+            if(System.currentTimeMillis()/1000>=host[0].expiresUnix){
+                approveBtn[0].setEnabled(false);hideInvite.run();
+                status.setText(approved[0]?"Pairing window expired. Check your other device for completion.":"Pairing expired. Close and tap Add new device again.");
+                return;
+            }
+            if(busy){handler.postDelayed(this,1500);return;}
+            JSONObject[] row={null};
+            cloudTask(status,()->row[0]=client.pairingRead(host[0],signed[0]),()->{
+                if(closed[0]||!d.isShowing()||row[0]==null)return;
+                try{
+                    String state=row[0].getString("state");
+                    if(state.equals("waiting")){
+                        status.setText("Waiting for your other PC or phone to connect…");
+                    }else if(state.equals("requested")&&!approved[0]){
+                        String reqKey=row[0].getString("joiner_public_key");
+                        if(joinedKey[0]!=null&&!joinedKey[0].equals(reqKey))
+                            throw new Exception("The requesting device changed. Restart pairing.");
+                        joinedKey[0]=reqKey;
+                        String digits=host[0].securityCode(reqKey);
+                        sasText.setText(digits.substring(0,3)+" "+digits.substring(3));
+                        approveBtn[0].setEnabled(true);
+                        status.setText("Compare these six digits with your other device. Approve ONLY when they match.");
+                    }else if(state.equals("approved")){
+                        status.setText("Approved. Waiting for your other device to finish connecting…");
+                    }else if(state.equals("completed")){
+                        approveBtn[0].setEnabled(false);hideInvite.run();
+                        status.setText("Device connected! All your devices now stay signed in and synced automatically.");
+                        return;
+                    }else if(state.equals("cancelled")){
+                        approveBtn[0].setEnabled(false);hideInvite.run();
+                        status.setText("Pairing cancelled.");
+                        return;
+                    }
+                    handler.postDelayed(poll[0],2000);
+                }catch(Exception err){approveBtn[0].setEnabled(false);status.setText(err.getMessage());}
+            });
+        }};
+        d.setOnDismissListener(x->{
+            closed[0]=true;dialogs.remove(d);clearCloudFields(b);
+            qrView.setImageDrawable(null);
+            if(bitmap[0]!=null){bitmap[0].eraseColor(0);bitmap[0].recycle();bitmap[0]=null;}
+            final DevicePairing activeHost=host[0];final CloudAuth.Session activeSession=signed[0];
+            if(!approved[0]&&activeHost!=null&&activeSession!=null){
+                String sid=activeHost.sessionId;
+                cloudWorker.execute(()->{
+                    try(CloudClient cleanup=new CloudClient(()->{},getPackageVersion())){cleanup.pairingCancel(sid,activeSession);}
+                    catch(Exception ignored){}
+                });
+            }
+            if(activeHost!=null)activeHost.close();
+            client.close();CloudSettingsStore.clear(profile);
+            cloudOpen=false;nextCloudCheck=0;
+        });
+        cloudRefresh(client,profile,store,status,verified->{
+            if(closed[0]||!d.isShowing())return;
+            signed[0]=verified;
+            cloudTask(status,()->{
+                host[0]=DevicePairing.create();
+                client.pairingCreate(host[0],verified);
+                inviteCode[0]=host[0].invitation();
+            },()->{
+                if(closed[0]||!d.isShowing())return;
+                try{
+                    com.google.zxing.common.BitMatrix bits=new com.google.zxing.MultiFormatWriter().encode(inviteCode[0],com.google.zxing.BarcodeFormat.QR_CODE,440,440);
+                    int[] pixels=new int[440*440];for(int y=0;y<440;y++)for(int x=0;x<440;x++)pixels[y*440+x]=bits.get(x,y)?0xff000000:0xffffffff;
+                    bitmap[0]=android.graphics.Bitmap.createBitmap(440,440,android.graphics.Bitmap.Config.ARGB_8888);
+                    bitmap[0].setPixels(pixels,0,440,0,0,440,440);Arrays.fill(pixels,0);
+                    qrView.setImageBitmap(bitmap[0]);qrView.setVisibility(View.VISIBLE);
+                    copyBtn.setVisibility(View.VISIBLE);
+                }catch(Exception ignored){copyBtn.setVisibility(View.VISIBLE);}
+                status.setText("Waiting for your other PC or phone to connect…");
+                handler.postDelayed(poll[0],2000);
+            });
+        });
+    }
+    /** Guided, authenticated, user-approved pairing from ANY connected PC or phone (auto-discovery or QR). */
     private void connectToPc(String invitation){
         if(busy)return;
         boolean existing=Store.vault(this).exists();
         if(existing&&!engine.isOpen()){scannedSecure=invitation.isEmpty()?null:invitation;toast("Unlock the existing vault first, then connect from Sync.");return;}
+        final DevicePairing[] peer={null};
+        if(!invitation.isEmpty()){
+            try{peer[0]=new DevicePairing(invitation);}catch(Exception error){Ui.error(this,error);return;}
+        }
         LinearLayout b=Ui.column(this);
-        b.addView(Ui.text(this,"On Windows open Sync → Add device. Scan its temporary QR; never share a permanent recovery code.",14,Ui.MUTED,false));
-        b.addView(Ui.button(this,"Scan secure Add device QR",true,()->startActivityForResult(new Intent(this,ScanQrActivity.class).putExtra("securePairing",true),15)));
-        if(invitation.isEmpty()){dialog("Connect to my PC",b);return;}
-        final DevicePairing peer;
-        try{peer=new DevicePairing(invitation);}catch(Exception error){Ui.error(this,error);return;}
-        b.addView(Ui.text(this,"Secure QR scanned. Sign in using the SAME cloud account as Windows. The phone will show six digits to compare.",13,Ui.PURPLE,true));
+        b.addView(Ui.text(this,peer[0]!=null
+            ?"Secure QR scanned. Sign in using the SAME cloud account as your other device. Compare the six digits to approve."
+            :"1. On your already connected PC or phone open Sync & Devices → Add new device.\n2. Sign in below — this phone finds it automatically (no QR needed), or tap Scan QR below.",13,peer[0]!=null?Ui.PURPLE:Ui.MUTED,peer[0]!=null));
         EditText email=Ui.field(b,"Cloud account email","",false,320),
             password=Ui.field(b,"Cloud account password","",true,1024);
         email.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
-        EditText master=existing?null:Ui.field(b,"Existing Windows vault master passphrase","",true,1024);
+        EditText master=existing?null:Ui.field(b,"Vault master passphrase","",true,1024);
         TextView number=Ui.text(this,"••• •••",26,Ui.INK,true);
         number.setGravity(Gravity.CENTER);b.addView(number);
         TextView status=Ui.text(this,"Ready. This pairing expires after two minutes.",13,Ui.MUTED,false);
         b.addView(status);
-        int stamp=epoch; CloudSettingsStore store=new CloudSettingsStore(this);
+        int stamp=epoch;CloudSettingsStore store=new CloudSettingsStore(this);
         CloudClient client=new CloudClient(()->{if(!active||stamp!=epoch)throw new IOException("Pairing was interrupted.");},getPackageVersion());
-        AlertDialog d=dialog("Connect to my PC · verify",b);
+        AlertDialog d=dialog("Connect to another device",b);
         final Runnable[] poll={null};
         final CloudAuth.Session[] authSession={null};
         final boolean[] finished={false};
         d.setOnDismissListener(x->{
-            dialogs.remove(d);if(!finished[0])client.close();peer.close();
+            dialogs.remove(d);if(!finished[0])client.close();if(peer[0]!=null)peer[0].close();
             clearCloudFields(b);cloudOpen=false;nextCloudCheck=0;
         });
-        b.addView(Ui.button(this,"Sign in & request approval",true,()->{
+        b.addView(Ui.button(this,peer[0]!=null?"Sign in & request approval":"Sign in & find waiting device",true,()->{
             String address=email.getText().toString().trim(),secret=password.getText().toString();
             String passphrase=master==null?"":master.getText().toString();
+            if(!existing&&passphrase.isEmpty()){status.setText("Enter your vault master passphrase to decrypt the synced vault on this phone.");return;}
             password.setText("");if(master!=null)master.setText("");
             cloudTask(status,()->authSession[0]=client.signIn(address,secret),()->{
                 if(!d.isShowing())return;
                 cloudAssure(client,authSession[0],null,store,status,false,verified->{
                     authSession[0]=verified;
-                    cloudTask(status,()->client.pairingRequest(peer,verified),()->{
-                        if(!d.isShowing())return;
+                    cloudTask(status,()->{
+                        if(peer[0]==null){
+                            List<JSONObject> waiting=client.pairingListWaiting(verified);
+                            if(waiting.isEmpty())throw new Exception("No waiting device found. Open Sync & Devices → Add new device on your other PC or phone, then try again.");
+                            if(waiting.size()>1)throw new Exception("More than one Add new device window is open. Close the extra one or tap Scan temporary QR below.");
+                            JSONObject row=waiting.get(0);
+                            peer[0]=DevicePairing.forJoin(row.getString("session_id"),Instant.parse(row.getString("expires_at")).getEpochSecond(),row.getString("initiator_public_key"));
+                        }
+                        client.pairingRequest(peer[0],verified);
+                    },()->{
+                        if(!d.isShowing()||peer[0]==null)return;
                         try{
-                            String sas=peer.securityCode();
+                            String sas=peer[0].securityCode();
                             number.setText(sas.substring(0,3)+" "+sas.substring(3));
-                            status.setText("Compare this number with Windows. The PC owner must explicitly approve.");
+                            status.setText("Compare these six digits with your other PC or phone and approve there.");
                             poll[0]=new Runnable(){public void run(){
-                                if(!d.isShowing()||finished[0])return;
-                                if(System.currentTimeMillis()/1000>=peer.expiresUnix){status.setText("Pairing expired. Scan a new QR.");return;}
+                                if(!d.isShowing()||finished[0]||peer[0]==null)return;
+                                if(System.currentTimeMillis()/1000>=peer[0].expiresUnix){status.setText("Pairing expired. Open Add new device again.");return;}
                                 if(busy){handler.postDelayed(this,1500);return;}
                                 String[] sealed={null};
-                                cloudTask(status,()->sealed[0]=client.pairingSealed(peer,verified),()->{
+                                cloudTask(status,()->sealed[0]=client.pairingSealed(peer[0],verified),()->{
                                     if(!d.isShowing())return;
                                     if(sealed[0]==null){
-                                        status.setText("Waiting for Windows to approve the matching security code…");
+                                        status.setText("Waiting for your other device to approve the matching six-digit code…");
                                         handler.postDelayed(poll[0],2000);return;
                                     }
                                     cloudTask(status,()->{
-                                        String secretPairing=peer.open(sealed[0]);
+                                        String secretPairing=peer[0].open(sealed[0]);
                                         JSONObject paired=CloudSnapshot.pairing(secretPairing,existing?engine.snapshot().getString("vaultId"):null,verified.owner);
                                         if(existing){
                                             if(!engine.isOpen())throw new IOException("Unlock your vault before pairing.");
                                             JSONObject old=store.load(paired.getString("vaultId"));
                                             if(old!=null){CloudSettingsStore.clear(old);throw new Exception("This vault is already connected. Disconnect explicitly before changing cloud keys.");}
                                         }else if(Store.vault(MainActivity.this).exists())throw new IOException("Vault was created during pairing. No data was replaced.");
-                                        byte[] inner=null;
+                                        List<byte[]> snapshots=null;
                                         try{
                                             if(!existing){
-                                                inner=client.firstSnapshot(paired,verified);
-                                                VaultEngine.importNew(Store.vault(MainActivity.this),inner,passphrase,Store.device(MainActivity.this));
+                                                snapshots=client.firstSnapshots(paired,verified);
+                                                VaultEngine.importNew(Store.vault(MainActivity.this),snapshots.get(0),passphrase,Store.device(MainActivity.this));
                                                 engine.open(passphrase);engine.revokeTrust();
+                                                if(snapshots.size()>1)engine.mergeCloud(snapshots.subList(1,snapshots.size()));
                                             }
                                             JSONObject profile=new JSONObject()
                                                 .put("version",1).put("ownerId",verified.owner).put("vaultId",paired.getString("vaultId"))
@@ -678,9 +835,9 @@ public final class MainActivity extends Activity {
                                                 .put("recoveryKey",paired.getString("recoveryKey")).put("refreshToken",verified.refresh)
                                                 .put("email",address).put("lastSyncUtc","").put("autoSync",true);
                                             try{store.save(profile);}finally{CloudSettingsStore.clear(profile);}
-                                            client.pairingComplete(peer,verified);
-                                        }finally{if(inner!=null)Arrays.fill(inner,(byte)0);}
-                                    },()->{finished[0]=true;status.setText("Connected successfully. Automatic sync is on.");d.dismiss();showVault();});
+                                            client.pairingComplete(peer[0],verified);
+                                        }finally{if(snapshots!=null)for(byte[] s:snapshots)Arrays.fill(s,(byte)0);}
+                                    },()->{finished[0]=true;status.setText("Connected! All your devices stay synced automatically.");d.dismiss();showVault();});
                                 });
                             }};
                             handler.postDelayed(poll[0],300);
@@ -689,12 +846,15 @@ public final class MainActivity extends Activity {
                 });
             });
         }));
+        if(peer[0]==null){
+            b.addView(Ui.button(this,"Scan temporary QR instead",false,()->{d.dismiss();startActivityForResult(new Intent(this,ScanQrActivity.class).putExtra("securePairing",true),15);}));
+        }
         b.addView(Ui.button(this,"Cancel pairing",false,d::dismiss));
     }
     private void joinCloud(String scanned){
         if(Store.vault(this).exists()){toast("A vault already exists. Unlock and use Sync to connect it.");return;}
         int stamp=epoch;CloudSettingsStore store=new CloudSettingsStore(this);CloudClient client=new CloudClient(()->{if(!active||stamp!=epoch)throw new IOException("Cloud operation cancelled.");},getPackageVersion());
-        LinearLayout b=Ui.column(this);b.addView(Ui.text(this,"Sign in with the same cloud account. Scan the connection QR on your own computer, then unlock its encrypted backup with your master passphrase. The passphrase stays on this phone.",13,Ui.MUTED,false));
+        LinearLayout b=Ui.column(this);b.addView(Ui.text(this,"Sign in with the same cloud account. Scan or paste the legacy recovery code if your other devices are offline, then unlock with your master passphrase.",13,Ui.MUTED,false));
         b.addView(Ui.button(this,"Scan cloud connection QR",false,()->startActivityForResult(new Intent(this,ScanQrActivity.class).putExtra("cloud",true),14)));
         EditText code=Ui.field(b,"Cloud connection code (BVCLOUD1:…)",scanned,false,1024);code.setSingleLine(false);code.setMaxLines(4);
         EditText email=Ui.field(b,"Cloud account email","",false,320),account=Ui.field(b,"Cloud account password","",true,1024),master=Ui.field(b,"Vault master passphrase","",true,1024);
@@ -704,11 +864,14 @@ public final class MainActivity extends Activity {
             String pairingCode=code.getText().toString().trim(),address=email.getText().toString().trim(),secret=account.getText().toString(),passphrase=master.getText().toString();account.setText("");master.setText("");
             CloudAuth.Session[] signed={null};cloudTask(status,()->signed[0]=client.signIn(address,secret),()->cloudAssure(client,signed[0],null,store,status,false,verified->cloudTask(status,()->{
                 if(Store.vault(this).exists())throw new IOException("A local vault already exists.");JSONObject pairing=CloudSnapshot.pairing(pairingCode,null,verified.owner);
-                byte[] inner=client.firstSnapshot(pairing,verified);
-                try{VaultEngine.importNew(Store.vault(this),inner,passphrase,Store.device(this));engine.open(passphrase);engine.revokeTrust();
+                List<byte[]> snapshots=client.firstSnapshots(pairing,verified);
+                try{
+                    VaultEngine.importNew(Store.vault(this),snapshots.get(0),passphrase,Store.device(this));
+                    engine.open(passphrase);engine.revokeTrust();
+                    if(snapshots.size()>1)engine.mergeCloud(snapshots.subList(1,snapshots.size()));
                     JSONObject profile=new JSONObject().put("version",1).put("ownerId",verified.owner).put("vaultId",pairing.getString("vaultId")).put("vaultSlot",pairing.getString("vaultSlot")).put("deviceSlot",UUID.randomUUID().toString()).put("recoveryKey",pairing.getString("recoveryKey")).put("refreshToken",verified.refresh).put("email",address).put("lastSyncUtc","").put("autoSync",true);
                     try{store.save(profile);}finally{CloudSettingsStore.clear(profile);}
-                }finally{Arrays.fill(inner,(byte)0);}
+                }finally{for(byte[] s:snapshots)Arrays.fill(s,(byte)0);}
             },()->{d.dismiss();showVault();})));
         }));
     }

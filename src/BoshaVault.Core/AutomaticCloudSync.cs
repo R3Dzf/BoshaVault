@@ -41,9 +41,10 @@ public static class AutomaticCloudSync
     public static async Task<Result> RunAsync(SupabaseSnapshotTransport transport, CloudProfile profile,
         Func<IReadOnlyList<byte[]>, Task<(byte[] Encrypted, int Conflicts)>>? merge,
         Func<Task<byte[]>> export, Func<byte[]?> readPending, Action<byte[]?> writePending,
-        Action save, CancellationToken ct = default)
+        Action save, CancellationToken ct = default, string? deviceLabel = null)
     {
         profile.Validate(profile.VaultId); ct.ThrowIfCancellationRequested();
+        string sessionLabel = SanitizeDeviceLabel(deviceLabel);
         byte[]? local = null; var remote = new List<RemoteEncryptedSnapshot>();
         bool downloaded = false, uploaded = false; int conflicts = 0; long transferBytes = 0;
         string telemetryVersion=typeof(CloudProject).Assembly.GetName().Version?.ToString()??"unknown";
@@ -116,7 +117,7 @@ public static class AutomaticCloudSync
                 {
                     string appVersion = typeof(CloudProject).Assembly.GetName().Version?.ToString() ?? "unknown";
                     await transport.RegisterCloudDeviceAsync("windows", Environment.OSVersion.VersionString,
-                        appVersion, "Windows app session", ct);
+                        appVersion, sessionLabel, ct);
                     await transport.RecordCloudSyncOutcomeAsync("success",
                         Math.Min(67_108_864L,transferBytes),null,ct);
                     profile.DeviceInventoryState = "visible";
@@ -152,7 +153,7 @@ public static class AutomaticCloudSync
                 {
                     string appVersion = typeof(CloudProject).Assembly.GetName().Version?.ToString() ?? "unknown";
                     await transport.RegisterCloudDeviceAsync("windows", Environment.OSVersion.VersionString,
-                        appVersion, "Windows app session", ct);
+                        appVersion, sessionLabel, ct);
                     await transport.RecordCloudSyncOutcomeAsync("failure",
                         Math.Min(67_108_864L,transferBytes),BoundedSyncErrorCode(ex),ct);
                 }
@@ -164,6 +165,15 @@ public static class AutomaticCloudSync
             throw;
         }
         finally { if (local != null) CryptographicOperations.ZeroMemory(local); foreach (var row in remote) CryptographicOperations.ZeroMemory(row.Blob); }
+    }
+
+    public static string SanitizeDeviceLabel(string? label)
+    {
+        if (string.IsNullOrWhiteSpace(label)) return "Windows app session";
+        string trimmed = label.Trim();
+        if (trimmed.Length > 64 || trimmed.Any(char.IsControl))
+            return "Windows app session";
+        return trimmed;
     }
 
     private static string ResourceBucket(long bytes) =>

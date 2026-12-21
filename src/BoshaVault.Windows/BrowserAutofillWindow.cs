@@ -41,6 +41,7 @@ public partial class MainWindow
                     return new(){Status="denied",Message="That account already exists; edit it in Lockvyn."};
                 activeSession.Upsert(captured);
                 selected=captured;
+                MarkVaultChanged();
                 Refresh();
                 lastActivity=DateTime.UtcNow;
                 return new(){Status="saved",Message="Saved the current site to your encrypted vault."};
@@ -76,6 +77,7 @@ public partial class MainWindow
                 changed.Password=request.Password;
                 activeSession.Upsert(changed);
                 selected=changed;
+                MarkVaultChanged();
                 Refresh();
                 lastActivity=DateTime.UtcNow;
                 return new(){Status="updated",Message="Encrypted saved password updated. Confirm the new password works on the website."};
@@ -135,6 +137,7 @@ public partial class MainWindow
                 };
                 activeSession.Upsert(item);
                 selected = item;
+                MarkVaultChanged();
                 Refresh();
                 lastActivity = DateTime.UtcNow;
                 return new() { Status = "saved", Message = "Saved to your encrypted Lockvyn vault. Complete signup on the website separately." };
