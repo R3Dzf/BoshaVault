@@ -148,6 +148,8 @@ internal sealed class UpdateDialog : Window
         request.Headers.Add("apikey", CloudProject.PublishableKey);
         request.Headers.Accept.ParseAdd("application/json");
         using var response = await PolicyHttp.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation.Token);
+        if (response.StatusCode is System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.ServiceUnavailable)
+            return (null, new Version(0, 0, 0), 100);
         if (!response.IsSuccessStatusCode || response.Content.Headers.ContentLength is > 8192)
             throw new InvalidOperationException("Cannot verify the Windows update policy.");
         await using var stream = await response.Content.ReadAsStreamAsync(cancellation.Token);
