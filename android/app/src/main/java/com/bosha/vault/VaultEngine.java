@@ -187,18 +187,23 @@ public final class VaultEngine implements AutoCloseable {
     }
     /** Safely unifies a split local vault into the account's primary cloud vault without losing unique logins. */
     public static int switchToUnifiedCloudVault(File destination,VaultEngine currentEngine,List<byte[]> targetSnapshots,String targetPassword,String device)throws Exception{
+        return switchToUnifiedCloudVault(destination,currentEngine,targetSnapshots,targetPassword,device,true);
+    }
+    public static int switchToUnifiedCloudVault(File destination,VaultEngine currentEngine,List<byte[]> targetSnapshots,String targetPassword,String device,boolean importCurrentLogins)throws Exception{
         if(targetSnapshots==null||targetSnapshots.isEmpty()||targetSnapshots.size()>64)throw new Exception("No valid cloud snapshots were provided.");
         byte[] oldEncrypted=currentEngine.export();
         JSONObject oldData=currentEngine.snapshot();
         List<JSONObject> oldEntries=new ArrayList<>();
-        JSONArray rawEntries=oldData.getJSONArray("entries");
-        for(int i=0;i<rawEntries.length();i++){
-            JSONObject e=rawEntries.getJSONObject(i);
-            if(!e.optBoolean("deleted",false)&&!e.optBoolean("purged",false))oldEntries.add(new JSONObject(e.toString()));
-        }
         List<String> oldFolders=new ArrayList<>();
-        JSONArray rawFolders=oldData.optJSONArray("folders");
-        if(rawFolders!=null)for(int i=0;i<rawFolders.length();i++)oldFolders.add(rawFolders.getString(i));
+        if(importCurrentLogins){
+            JSONArray rawEntries=oldData.getJSONArray("entries");
+            for(int i=0;i<rawEntries.length();i++){
+                JSONObject e=rawEntries.getJSONObject(i);
+                if(!e.optBoolean("deleted",false)&&!e.optBoolean("purged",false))oldEntries.add(new JSONObject(e.toString()));
+            }
+            JSONArray rawFolders=oldData.optJSONArray("folders");
+            if(rawFolders!=null)for(int i=0;i<rawFolders.length();i++)oldFolders.add(rawFolders.getString(i));
+        }
         File staged=new File(destination.getParentFile(),UUID.randomUUID()+".unify");
         byte[] verified=null;
         try{
@@ -208,7 +213,7 @@ public final class VaultEngine implements AutoCloseable {
                 target.open(targetPassword);
                 target.revokeTrust();
                 if(targetSnapshots.size()>1)target.mergeCloud(targetSnapshots.subList(1,targetSnapshots.size()));
-                if(!oldEntries.isEmpty()||!oldFolders.isEmpty()){
+                if(importCurrentLogins&&(!oldEntries.isEmpty()||!oldFolders.isEmpty())){
                     JSONObject merged=target.snapshot();
                     for(String folder:oldFolders){try{FolderCatalog.add(merged,folder);}catch(Exception ignored){}}
                     JSONArray targetEntries=merged.getJSONArray("entries");
@@ -251,6 +256,78 @@ public final class VaultEngine implements AutoCloseable {
             return imported;
         }finally{
             Arrays.fill(oldEncrypted,(byte)0);
+            if(verified!=null)Arrays.fill(verified,(byte)0);
+            Files.deleteIfExists(staged.toPath());
+            Files.deleteIfExists(new File(staged+".lock").toPath());
+            Files.deleteIfExists(new File(staged+".previous").toPath());
+        }
+    }
+    /** Re-seals this vault under a fresh vaultId with the same master passphrase so stale devices cannot merge old data back in. */
+    public synchronized void rotateVaultIdentity(String password)throws Exception{
+        verifyPassword(password);
+        String nextVaultId=UUID.randomUUID().toString();
+        JSONObject h=new JSONObject().put("name","argon2id").put("memoryKiB",65536).put("iterations",3).put("parallelism",4).put("salt",b64(random(16)));
+        JSONObject nextEnv=new JSONObject().put("format","BoshaVault").put("version",1).put("vaultId",nextVaultId).put("keyEpoch",1).put("kdf",h);
+        byte[] nextKey=random(32),kek=derive(password,h);
+        try{
+            nextEnv.put("wrap",encrypt(kek,nextKey,wrapAad(nextEnv)));
+            JSONObject body=new JSONObject(data.toString());
+            body.put("vaultId",nextVaultId).put("revision",body.getLong("revision")+1);
+            byte[] bytes=seal(nextEnv,body,nextKey);
+            write(bytes,hash,false);
+            Files.deleteIfExists(new File(path+".previous").toPath());
+            Arrays.fill(key,(byte)0);key=nextKey;nextKey=new byte[0];
+            envelope=nextEnv;data=body;hash=sha(bytes);
+        }finally{Arrays.fill(kek,(byte)0);Arrays.fill(nextKey,(byte)0);}
+    }
+    /** Lists automatic local backups (pre-switch, pre-restore, and .previous) newest first. */
+    public static List<File> listAutomaticBackups(File vaultFile){
+        List<File> out=new ArrayList<>();
+        File dir=vaultFile.getParentFile();
+        if(dir==null||!dir.isDirectory())return out;
+        File[] files=dir.listFiles();
+        if(files==null)return out;
+        String prevName=vaultFile.getName()+".previous";
+        for(File f:files){
+            if(!f.isFile())continue;
+            String n=f.getName();
+            if(n.equals(prevName)
+                ||(n.contains(".before-switch-")&&n.endsWith(".boshavault"))
+                ||(n.contains(".before-restore-")&&n.endsWith(".boshavault"))){
+                out.add(f);
+            }
+        }
+        out.sort((a,b)->Long.compare(b.lastModified(),a.lastModified()));
+        return out;
+    }
+    /** Restores a verified encrypted backup over the active vault after saving a safety copy of the current vault. */
+    public static int restoreFromBackupFile(File destination,VaultEngine currentEngine,File backupFile,String backupPassword,String device,boolean freshVaultId)throws Exception{
+        if(backupFile==null||!backupFile.isFile())throw new Exception("Backup file was not found.");
+        byte[] oldEncrypted=currentEngine.export();
+        byte[] backupBytes=read(backupFile);
+        File staged=new File(destination.getParentFile(),UUID.randomUUID()+".restore");
+        byte[] verified=null;
+        try{
+            Files.write(staged.toPath(),backupBytes);
+            int activeCount=0;
+            try(VaultEngine target=new VaultEngine(staged,device)){
+                target.open(backupPassword);
+                if(freshVaultId)target.rotateVaultIdentity(backupPassword);
+                JSONArray entries=target.snapshot().getJSONArray("entries");
+                for(int i=0;i<entries.length();i++){
+                    JSONObject e=entries.getJSONObject(i);
+                    if(!e.optBoolean("deleted",false)&&!e.optBoolean("purged",false))activeCount++;
+                }
+                verified=target.export();
+            }
+            File safety=new File(destination.getParentFile(),"vault.before-restore-"+System.currentTimeMillis()+".boshavault");
+            try(VaultEngine backupWriter=new VaultEngine(safety,device)){backupWriter.write(oldEncrypted,null,false);}
+            finally{Files.deleteIfExists(new File(safety+".lock").toPath());}
+            currentEngine.replaceFileWithVerified(verified);
+            return activeCount;
+        }finally{
+            Arrays.fill(oldEncrypted,(byte)0);
+            Arrays.fill(backupBytes,(byte)0);
             if(verified!=null)Arrays.fill(verified,(byte)0);
             Files.deleteIfExists(staged.toPath());
             Files.deleteIfExists(new File(staged+".lock").toPath());
