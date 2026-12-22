@@ -201,8 +201,10 @@ public partial class MainWindow : Window
                 () => Task.FromResult(session == opened && generation == stamp && opened?.IsOpen == true
                     ? opened.ExportEncrypted() : File.ReadAllBytes(vaultPath)),
                 store.ReadPending, store.WritePending, () => store.Save(profile), deviceLabel: preferences.DeviceName);
+            bool showSplitWarning = result.AccountVaultSlotCount > 1 &&
+                profile.VaultSlot != CloudSnapshotCodec.AccountVaultSlot(profile.OwnerId);
             CloudStatus.Text = result.WaitingForUnlock ? "Cloud update ready · unlock to apply" :
-                result.AccountVaultSlotCount > 1 ? "⚠ Multiple vaults on account · open Sync to unify" :
+                showSplitWarning ? "⚠ Multiple vaults on account · open Sync" :
                 result.Conflicts > 0 ? $"Cloud synced · {result.Conflicts} conflict copies" : "Cloud synced · up to date";
         }
         catch (Exception ex) when (ex is VaultException or IOException or System.Net.Http.HttpRequestException or CryptographicException or UnauthorizedAccessException or OperationCanceledException)
@@ -368,17 +370,16 @@ public partial class MainWindow : Window
     {
         if (busy) return;
         if (File.Exists(vaultPath)) { LockError.Text = "Unlock this vault and connect it from Sync. A local vault already exists."; return; }
-        var d = new FormDialog(this, "Connect to another device or cloud", 520);
-        d.Label("Use the same Lockvyn cloud account on all of your Windows PCs and Android phones at the same time.");
-        d.Label("Easy setup: open Sync & Devices → Add new device on ANY connected PC or phone, then sign in below — no recovery code needed.");
+        var d = new FormDialog(this, "Sign in to cloud vault", 500);
+        d.Label("Sign in with your Lockvyn cloud account and enter your vault master passphrase to download your vault on this PC.");
         var email = d.Field("Cloud account email", "", 320);
         var account = d.Secret("Cloud account password");
-        var master = d.Secret("Vault master passphrase (optional now — or enter after approval)");
+        var master = d.Secret("Vault master passphrase");
         var legacyCode = new PasswordBox { MaxLength = 1024, Margin = new Thickness(0, 4, 0, 8) };
         var legacyPanel = new StackPanel { Margin = new Thickness(0, 4, 0, 8) };
         legacyPanel.Children.Add(new TextBlock
         {
-            Text = "If none of your other devices are online, paste your BVCLOUD1: recovery code here and enter your vault master passphrase above:",
+            Text = "Optional: paste a legacy BVCLOUD1: recovery code only if restoring an older pre-unified backup:",
             TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 4)
         });
         legacyPanel.Children.Add(legacyCode);
@@ -387,33 +388,36 @@ public partial class MainWindow : Window
         using var http = new System.Net.Http.HttpClient(new System.Net.Http.HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(30) };
         var auth = new SupabaseCloudAccount(http); bool running = false; int stamp = generation;
 
-        async Task CompleteRestore(SupabaseCloudAccount.Session signed, string addr, CloudPairing pairing, string password)
+        async Task CompleteRestore(SupabaseCloudAccount.Session signed, string addr, Guid vaultSlot, string recoveryKey, Guid expectedVaultId, string password)
         {
-            if (password.Length == 0)
-            {
-                string? prompted = PromptMasterPassphrase(d);
-                if (string.IsNullOrEmpty(prompted)) throw new OperationCanceledException();
-                password = prompted;
-            }
-            status.Text = "Downloading and verifying encrypted snapshots from all devices…";
+            status.Text = "Downloading and verifying your encrypted cloud vault…";
             var transport = new SupabaseSnapshotTransport(http, new Uri(CloudProject.Url), CloudProject.PublishableKey, _ => Task.FromResult(signed.AccessToken));
-            var rows = await transport.ListAsync(pairing.VaultSlot, cancellation.Token);
-            if (rows.Count == 0) throw new VaultException("No cloud backup yet. Sync the first device before joining.");
-            byte[] key = CloudSnapshotCodec.ParseRecoveryKey(pairing.RecoveryKey);
+            var rows = await transport.ListAsync(vaultSlot, cancellation.Token);
+            if (rows.Count == 0)
+                throw new VaultException("No cloud vault found for this account yet. Sign in on a device that already has your vault first.");
+            byte[] key = CloudSnapshotCodec.ParseRecoveryKey(recoveryKey);
             var innerSnapshots = new List<byte[]>();
             try
             {
+                Guid resolvedVaultId = expectedVaultId;
                 long? expectedEpoch = null;
                 foreach (var row in rows)
                 {
-                    byte[] inner = CloudSnapshotCodec.Open(row.Blob, key, pairing.VaultSlot, row.DeviceSlot);
+                    byte[] inner;
+                    try { inner = CloudSnapshotCodec.Open(row.Blob, key, vaultSlot, row.DeviceSlot); }
+                    catch (VaultException)
+                    {
+                        throw new VaultException("Incorrect vault master passphrase for this cloud account. Check your master passphrase and try again.");
+                    }
                     innerSnapshots.Add(inner);
                     var env = VaultCodec.Parse(inner);
-                    if (env.VaultId != pairing.VaultId.ToString("D"))
-                        throw new VaultException("Cloud vault identity does not match the pairing code.");
+                    Guid rowVaultId = Guid.Parse(env.VaultId);
+                    if (resolvedVaultId == Guid.Empty) resolvedVaultId = rowVaultId;
+                    else if (rowVaultId != resolvedVaultId)
+                        throw new VaultException("Cloud vault identity mismatch. Sync your devices before restoring.");
                     if (expectedEpoch == null) expectedEpoch = env.KeyEpoch;
                     else if (env.KeyEpoch != expectedEpoch)
-                        throw new VaultException("Cloud snapshots have mismatched key epochs. Reconcile your devices before joining.");
+                        throw new VaultException("Cloud snapshots have mismatched key epochs. Sync your other devices first.");
                 }
                 if (stamp != generation || File.Exists(vaultPath)) throw new OperationCanceledException();
                 var opened = await VaultSession.RestoreCloudNew(vaultPath, innerSnapshots, password, deviceId);
@@ -421,8 +425,8 @@ public partial class MainWindow : Window
                 session = opened;
                 var profile = new CloudProfile
                 {
-                    OwnerId = signed.OwnerId, VaultId = pairing.VaultId, VaultSlot = pairing.VaultSlot,
-                    DeviceSlot = Guid.NewGuid(), RecoveryKey = pairing.RecoveryKey,
+                    OwnerId = signed.OwnerId, VaultId = resolvedVaultId, VaultSlot = vaultSlot,
+                    DeviceSlot = Guid.NewGuid(), RecoveryKey = recoveryKey,
                     RefreshToken = signed.RefreshToken, Email = addr
                 };
                 try { new CloudProfileStore(root).Save(profile); } finally { profile.Clear(); }
@@ -447,27 +451,26 @@ public partial class MainWindow : Window
             try
             {
                 if (File.Exists(vaultPath)) throw new VaultException("A local vault already exists.");
+                if (password.Length == 0) throw new VaultException("Enter your vault master passphrase.");
                 status.Text = "Signing in to your Lockvyn cloud account…";
                 var signed = await auth.SignIn(addr, secret, cancellation.Token);
                 var factors = await auth.ListFactors(signed, cancellation.Token);
                 if (factors.RequiresChallenge(signed)) signed = CloudMfaDialog.Verify(d, auth, signed, factors.Totp, _ => { },
                     () => { if (stamp != generation || !d.IsVisible) throw new OperationCanceledException(); }, cancellation.Token);
-                CloudPairing pairing;
                 if (useLegacyCode)
                 {
-                    pairing = CloudPairing.Decode(pairingCode, Guid.Empty, signed.OwnerId);
+                    var pairing = CloudPairing.Decode(pairingCode, Guid.Empty, signed.OwnerId);
+                    await CompleteRestore(signed, addr, pairing.VaultSlot, pairing.RecoveryKey, pairing.VaultId, password);
                 }
                 else
                 {
-                    status.Text = "Waiting for approval from your other PC or phone…";
-                    var joined = DeviceJoinWindow.Show(d, http, signed, Guid.Empty,
-                        () => stamp == generation && d.IsVisible && !File.Exists(vaultPath), cancellation.Token);
-                    if (joined == null) throw new OperationCanceledException();
-                    pairing = joined;
+                    status.Text = "Deriving your local encryption key…";
+                    Guid slot = CloudSnapshotCodec.AccountVaultSlot(signed.OwnerId);
+                    string recoveryKey = await CloudSnapshotCodec.DeriveAccountRecoveryKeyAsync(signed.OwnerId, password);
+                    await CompleteRestore(signed, addr, slot, recoveryKey, Guid.Empty, password);
                 }
-                await CompleteRestore(signed, addr, pairing, password);
             }
-            catch (OperationCanceledException) { status.Text = "Cloud connection cancelled. No local vault was changed."; }
+            catch (OperationCanceledException) { status.Text = "Cloud sign-in cancelled. No local vault was changed."; }
             catch (Exception ex) when (ex is VaultException or IOException or System.Net.Http.HttpRequestException or CryptographicException or UnauthorizedAccessException)
             { status.Text = ex is VaultException ? ex.Message : "Cloud could not be reached or opened. Try again when connected."; }
             finally { secret = ""; pairingCode = ""; password = ""; running = false; }
@@ -478,11 +481,11 @@ public partial class MainWindow : Window
         legacyPanel.Children.Add(legacyButton);
         d.Body.Children.Add(new Expander
         {
-            Header = "Other devices offline? Use legacy recovery code",
+            Header = "Advanced · restore with legacy recovery code",
             Content = legacyPanel, IsExpanded = false, Margin = new Thickness(0, 8, 0, 8)
         });
         d.Body.Children.Add(status);
-        d.Action("Connect via my other PC or phone", async () => await RunFlow(false), true);
+        d.Action("Sign in & restore vault", async () => await RunFlow(false), true);
         d.Action("Cancel", d.Close);
         d.Closed += (_, _) => { cancellation.Cancel(); legacyCode.Clear(); account.Clear(); master.Clear(); };
         d.ShowDialog();
@@ -775,44 +778,55 @@ public partial class MainWindow : Window
     private void SyncClick(object sender, RoutedEventArgs e)
     {
         if (session == null) return;
-        var d = new FormDialog(this, "Sync & Devices", 540);
+        var d = new FormDialog(this, "Sync & Devices", 500);
         CloudProfile? summaryProfile = null;
         try { summaryProfile = new CloudProfileStore(root).Load(Guid.Parse(session.Data.VaultId)); }
         catch (Exception ex) when (ex is VaultException or IOException or UnauthorizedAccessException) { }
         bool connected = summaryProfile != null;
+        string email = summaryProfile?.Email ?? "";
         string lastSynced = summaryProfile?.LastSyncUtc ?? "";
         summaryProfile?.Clear();
-        d.Label(connected
-            ? "Cloud sync is connected. New passwords sync automatically when Internet is available. Open your vault on other devices to apply changes."
-            : "Connect an encrypted cloud account once to sync passwords between your devices automatically.");
-        var cloudCard = new StackPanel { Margin = new Thickness(0, 8, 0, 14) };
+        var cloudCard = new StackPanel { Margin = new Thickness(0, 4, 0, 12) };
         cloudCard.Children.Add(new TextBlock {
-            Text = connected ? "● Cloud connected · automatic sync" : "○ Cloud not connected",
+            Text = connected ? "● Cloud sync connected" : "○ Cloud not connected",
             FontWeight = FontWeights.SemiBold, FontSize = 17,
             Foreground = connected ? Brushes.SeaGreen : Brushes.SlateGray });
         cloudCard.Children.Add(new TextBlock { Text = connected
-            ? "Use Cloud Sync to view last sync, sync manually, or manage your account."
-            : "Your local vault stays available offline. Cloud is optional.",
-            Foreground = Brushes.DimGray, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 7, 0, 7) });
+            ? email + (lastSynced.Length == 0 ? " · waiting for first sync" : " · last synced " + lastSynced)
+            : "Sign in once to keep the exact same vault synced across all your PCs and phones.",
+            Foreground = Brushes.DimGray, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 4) });
         d.Body.Children.Add(cloudCard);
         if (connected)
         {
-            d.Label(lastSynced.Length == 0 ? "No successful sync yet." : "Last synced: " + lastSynced);
             var hubStatus = new TextBlock { Foreground = Brushes.DimGray,
-                TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 5) };
+                TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 6) };
             d.Action("Sync Now", async () =>
             {
-                hubStatus.Text = "Synchronizing encrypted changes…";
+                hubStatus.Text = "Syncing…";
                 await RunCloudSync();
                 if (d.IsVisible) hubStatus.Text = CloudStatus.Text;
             }, true, true);
             d.Body.Children.Add(hubStatus);
+            d.Action("Cloud account & 2FA", () => { d.Close(); CloudClick(sender, e); }, false, true);
         }
-        d.Action("Cloud Sync · manage account", () => { d.Close(); CloudClick(sender, e); }, false, true);
-        d.Action("Add new device · PC or phone", () => { d.Close(); OpenCloudSync(true); }, false, true);
-        d.Label("Connect another Windows PC automatically or scan the two-minute QR on Android, then confirm six matching digits on both screens.");
-        d.Action("Offline transfer · private Wi-Fi", () => { d.Close(); OfflineTransferClick(sender, e); }, false, true);
-        d.Label("Use offline transfer only when cloud access is unavailable. Private-network tools are tucked into advanced options.");
+        else
+        {
+            d.Action("Sign in & sync", () => { d.Close(); CloudClick(sender, e); }, true, true);
+        }
+        var offlinePanel = new StackPanel { Margin = new Thickness(0, 6, 0, 4) };
+        offlinePanel.Children.Add(new TextBlock
+        {
+            Text = "Optional local transfer when Internet is unavailable.",
+            Foreground = Brushes.DimGray, FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 6)
+        });
+        var wifiBtn = d.Action("Offline transfer · private Wi-Fi", () => { d.Close(); OfflineTransferClick(sender, e); }, false, true);
+        d.Body.Children.Remove(wifiBtn);
+        offlinePanel.Children.Add(wifiBtn);
+        d.Body.Children.Add(new Expander
+        {
+            Header = "Offline Wi-Fi transfer (optional)",
+            Content = offlinePanel, IsExpanded = false, Margin = new Thickness(0, 10, 0, 6)
+        });
         d.ShowDialog();
     }
 

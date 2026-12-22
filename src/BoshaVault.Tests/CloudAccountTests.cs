@@ -139,6 +139,37 @@ public static class CloudAccountTests
                 Check(backup.Data.Entries.Any(x => x.Title == "only on split pc"), "encrypted backup opens with the old passphrase and preserves old logins");
             }
             finally { switched.Session.Dispose(); }
+
+            // Deterministic zero-knowledge account vault slot & outer key derivation (no cross-device approval required).
+            Guid ownerA = Guid.Parse("11111111-2222-3333-4444-555555555555");
+            Guid ownerB = Guid.Parse("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+            Guid slotA1 = CloudSnapshotCodec.AccountVaultSlot(ownerA);
+            Guid slotA2 = CloudSnapshotCodec.AccountVaultSlot(ownerA);
+            Guid slotB = CloudSnapshotCodec.AccountVaultSlot(ownerB);
+            Check(slotA1 == slotA2 && slotA1 != slotB && slotA1 != Guid.Empty,
+                "AccountVaultSlot is deterministic per account and distinct across accounts");
+            Check(slotA1.ToString("D")[14] == '5', "AccountVaultSlot encodes RFC 4122 version 5 UUID");
+
+            string keyNfc = await CloudSnapshotCodec.DeriveAccountRecoveryKeyAsync(ownerA, "correct horse battery staple caf\u00e9 \U0001F511");
+            string keyNfd = await CloudSnapshotCodec.DeriveAccountRecoveryKeyAsync(ownerA, "correct horse battery staple cafe\u0301 \U0001F511");
+            string keyDiffPass = await CloudSnapshotCodec.DeriveAccountRecoveryKeyAsync(ownerA, "different master passphrase 123456");
+            string keyDiffOwner = await CloudSnapshotCodec.DeriveAccountRecoveryKeyAsync(ownerB, "correct horse battery staple caf\u00e9 \U0001F511");
+            Check(keyNfc == keyNfd && keyNfc.Length == 43,
+                "DeriveAccountRecoveryKeyAsync is deterministic and NFC-normalized");
+            Check(keyNfc != keyDiffPass && keyNfc != keyDiffOwner,
+                "DeriveAccountRecoveryKeyAsync binds both account owner and master passphrase");
+            byte[] parsedDerived = CloudSnapshotCodec.ParseRecoveryKey(keyNfc);
+            try
+            {
+                byte[] sealedWithDerived = CloudSnapshotCodec.Seal(snapA, parsedDerived, slotA1, Guid.Parse("33333333-3333-3333-3333-333333333333"));
+                byte[] openedWithDerived = CloudSnapshotCodec.Open(sealedWithDerived, parsedDerived, slotA1, Guid.Parse("33333333-3333-3333-3333-333333333333"));
+                Check(openedWithDerived.SequenceEqual(snapA), "derived account outer key seals and opens snapshots cleanly");
+            }
+            finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(parsedDerived); }
+
+            await a.VerifyPasswordAsync("synthetic long cloud master passphrase");
+            await Reject(() => a.VerifyPasswordAsync("wrong master passphrase 123456"),
+                "VerifyPasswordAsync rejects an incorrect local master passphrase");
         }
         finally{Directory.Delete(folder,true);profile.Clear();}
         Console.WriteLine($"RESULT: {passed} cloud account/pairing/atomic merge checks passed.");

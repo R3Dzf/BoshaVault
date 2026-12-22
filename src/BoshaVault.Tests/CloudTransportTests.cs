@@ -21,6 +21,9 @@ public static class CloudTransportTests
                req.Headers.Authorization?.Scheme!="Bearer")
                 throw new Exception("Cloud transport request missing authentication.");
             Requests.Add(req.Method+" "+req.RequestUri+" "+body);
+            if(req.Method==HttpMethod.Post && req.RequestUri!.AbsolutePath.EndsWith("/lockvyn_cloud_sync_status", StringComparison.Ordinal))
+                return new HttpResponseMessage(HttpStatusCode.NotFound)
+                { Content=new StringContent("{\"code\":\"PGRST202\",\"message\":\"Could not find the function public.lockvyn_cloud_sync_status\"}",Encoding.UTF8,"application/json") };
             if(req.Method==HttpMethod.Post)
                 return new HttpResponseMessage(HttpStatusCode.Created)
                 { Content=new StringContent("",Encoding.UTF8,"application/json") };
@@ -43,6 +46,9 @@ public static class CloudTransportTests
             new Uri("https://example-project.supabase.co/"),
             "sb_publishable_dummy_test_key_not_real",
             _=>Task.FromResult("synthetic_auth_token_0123456789"));
+        var syncStatus = await store.GetCloudSyncStatusAsync();
+        if(syncStatus.Suspended)
+            throw new Exception("FAIL missing lockvyn_cloud_sync_status RPC should fall back to not suspended.");
         await store.UploadAsync(Guid.NewGuid(),vaultSlot,deviceSlot,opaqueBlob);
         var result=await store.ListAsync(vaultSlot);
         if(result.Count!=1 || result[0].DeviceSlot!=deviceSlot ||
@@ -55,6 +61,7 @@ public static class CloudTransportTests
         try {await store.ListAsync(vaultSlot);} catch(VaultException){rejected=true;}
         if(!rejected)throw new Exception("FAIL cloud checksum validation.");
         Console.WriteLine("PASS cloud transport uses Auth+RLS-targeted API and transfers only opaque encrypted content");
+        Console.WriteLine("PASS missing lockvyn_cloud_sync_status RPC (HTTP 404) falls back cleanly without blocking sync");
         Console.WriteLine("PASS cloud snapshot checksum mismatch rejected");
     }
 }

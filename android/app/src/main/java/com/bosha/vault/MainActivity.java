@@ -120,7 +120,8 @@ public final class MainActivity extends Activity {
                         autoSession=signed;autoSessionSlot=profile.getString("vaultSlot");autoSessionUntil=SystemClock.elapsedRealtime()+45000;
                     }
                     int conflicts=client.syncAutomatic(engine,null,profile,store,signed);
-                    if(client.lastAccountVaultSlotCount>1)result="⚠ Multiple vaults on account · open Sync to unify";
+                    boolean canonicalSlot=CloudSnapshot.accountVaultSlot(signed.owner).equals(profile.getString("vaultSlot"));
+                    if(client.lastAccountVaultSlotCount>1&&!canonicalSlot)result="⚠ Multiple vaults on account · open Sync";
                     else if(conflicts>0)result="Cloud synced · "+conflicts+" conflict copies";
                 }
             }catch(Exception e){autoSession=null;result="Cloud offline · changes retry automatically";}
@@ -137,11 +138,10 @@ public final class MainActivity extends Activity {
             task(()->{try{if(exists)engine.open(password);else engine.create(password);attempts=0;}catch(Exception error){attempts++;retryAfter=SystemClock.elapsedRealtime()+Math.min(30000,1000L<<Math.min(attempts,5));throw error;}},this::showVault);
         }));
         if(exists&&Biometrics.available(this))root.addView(Ui.button(this,"Unlock with fingerprint",false,()->Biometrics.unlock(this,(key,error)->{if(error!=null){Ui.error(this,error);return;}task(()->{try{engine.openWithKey(key);}finally{Arrays.fill(key,(byte)0);}},this::showVault);} )));
+        if(!exists)root.addView(Ui.button(this,"Sign in to cloud vault",false,this::signInToCloudVault));
         root.addView(Ui.button(this,"Import encrypted vault",false,this::chooseImport));
         root.addView(Ui.button(this,"Check for app updates",false,this::appUpdates));
         if(!exists)root.addView(Ui.button(this,"Receive from your Windows app",false,()->showPairing(false)));
-        if(!exists)root.addView(Ui.button(this,"Connect to another device · PC or phone",false,()->connectToPc("")));
-        if(!exists)root.addView(Ui.button(this,"Restore from cloud · legacy recovery code",false,()->joinCloud("")));
         Ui.gap(root,16);String installedVersion="";try{installedVersion=AndroidUpdater.installed(this).versionName;}catch(Exception ignored){}
         root.addView(Ui.text(this,"Lockvyn v"+installedVersion+" · works offline\nA lost passphrase cannot be reset. Keep an encrypted backup.",11,Ui.MUTED,false));
         if(pendingImport!=null)handler.post(()->importPrompt(pendingImport));
@@ -246,10 +246,16 @@ public final class MainActivity extends Activity {
         LinearLayout b=Ui.column(this);EditText name=Ui.field(b,"New folder name","",false,100);AlertDialog d=dialog("New folder",b);
         b.addView(Ui.button(this,"Add folder",true,()->{try{String typed=FolderCatalog.normalize(name.getText().toString());String canonical=typed;for(String existing:FolderCatalog.choices(engine.snapshot()))if(existing.equalsIgnoreCase(typed)){canonical=existing;break;}final String value=canonical;task(()->engine.addFolder(value),()->{d.dismiss();added.accept(value);});}catch(Exception e){toast(e.getMessage());}}));
     }
-    private AlertDialog dialog(String title,LinearLayout body){ScrollView scroll=new ScrollView(this);scroll.setScrollBarSize(Ui.dp(this,3));scroll.setScrollBarStyle(View.SCROLLBARS_INSIDE_OVERLAY);int p=Ui.dp(this,22);body.setPadding(p,p,p,p);scroll.addView(body);AlertDialog d=new AlertDialog.Builder(this).setTitle(title).setView(scroll).setNegativeButton("Close",null).create();dialogs.add(d);d.setOnDismissListener(x->dialogs.remove(d));d.show();d.getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE,WindowManager.LayoutParams.FLAG_SECURE);
+    private AlertDialog dialog(String title,LinearLayout body){ScrollView scroll=new ScrollView(this);scroll.setScrollBarSize(Ui.dp(this,3));scroll.setScrollBarStyle(View.SCROLLBARS_INSIDE_OVERLAY);int p=Ui.dp(this,22);body.setPadding(p,p,p,p);scroll.addView(body);AlertDialog d=new AlertDialog.Builder(this).setTitle(title).setView(scroll).setNegativeButton("Close",null).create();dialogs.add(d);d.setOnDismissListener(x->dialogs.remove(d));d.show();Window w=d.getWindow();w.setFlags(WindowManager.LayoutParams.FLAG_SECURE,WindowManager.LayoutParams.FLAG_SECURE);
         // Some forms add fields after showing. AlertDialog otherwise marks the initially
         // non-editable window ALT_FOCUSABLE_IM and prevents the soft keyboard.
-        d.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);d.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);return d;}
+        w.clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        final Window.Callback orig=w.getCallback();
+        if(orig!=null)w.setCallback((Window.Callback)java.lang.reflect.Proxy.newProxyInstance(Window.Callback.class.getClassLoader(),new Class<?>[]{Window.Callback.class},(proxy,method,args)->{
+            String name=method.getName();if("dispatchTouchEvent".equals(name)||"dispatchKeyEvent".equals(name))lastTouch=SystemClock.elapsedRealtime();
+            try{return method.invoke(orig,args);}catch(java.lang.reflect.InvocationTargetException ex){throw ex.getTargetException();}
+        }));
+        return d;}
     private void detail(JSONObject entry){
         try{
             LinearLayout b=Ui.column(this);b.addView(Ui.text(this,entry.getString("url").isEmpty()?"No website saved":VaultEngine.host(entry.getString("url")),12,Ui.MUTED,false));b.addView(Ui.text(this,"Folder: "+entry.getString("folder"),12,Ui.PURPLE,false));Ui.gap(b,16);
@@ -318,21 +324,14 @@ public final class MainActivity extends Activity {
         }catch(Exception ignored){}finally{CloudSettingsStore.clear(local);}
         LinearLayout card=Ui.card(this,connected?Ui.GREEN:Ui.SOFT);
         card.addView(Ui.text(this,connected?"● Cloud connected":"○ Cloud not connected",18,Ui.INK,true));
-        card.addView(Ui.text(this,connected?"Account: "+email+"\nAutomatic encrypted sync is available.":"Connect once to sync logins securely between your devices.",13,Ui.MUTED,false));
-        if(connected)card.addView(Ui.text(this,last.isEmpty()?"No successful sync yet.":"Last synced: "+last,12,Ui.MUTED,false));
+        card.addView(Ui.text(this,connected?email+"\nAutomatic sync is enabled.":"Sign in once to keep the exact same vault synced across all your PCs and phones.",13,Ui.MUTED,false));
+        if(connected)card.addView(Ui.text(this,last.isEmpty()?"Waiting for first sync.":"Last synced: "+last,12,Ui.MUTED,false));
         b.addView(card);
-        b.addView(Ui.button(this,"Cloud Sync · status & sync now",true,()->{if(hub[0]!=null)hub[0].dismiss();cloud();}));
-        if(connected){
-            b.addView(Ui.button(this,"Add new device · PC or phone",false,()->{if(hub[0]!=null)hub[0].dismiss();approveNewDevice();}));
-            b.addView(Ui.text(this,"Approve another Windows PC or Android phone right from this phone — compare six digits and approve. All devices stay signed in and synced together.",12,Ui.MUTED,false));
-        }else{
-            b.addView(Ui.button(this,"Connect to another device · PC or phone",false,()->{if(hub[0]!=null)hub[0].dismiss();connectToPc("");}));
-            b.addView(Ui.text(this,"On your already connected PC or phone open Sync & Devices → Add new device, then sign in here (no QR scan needed, or scan its QR).",12,Ui.MUTED,false));
-        }
+        b.addView(Ui.button(this,connected?"Cloud Sync · sync & 2FA":"Sign in & sync",true,()->{if(hub[0]!=null)hub[0].dismiss();cloud();}));
         LinearLayout advanced=Ui.column(this);advanced.setVisibility(View.GONE);
         advanced.addView(Ui.button(this,"Transfer over private Wi-Fi (offline)",false,()->{if(hub[0]!=null)hub[0].dismiss();showPairing(true);}));
-        advanced.addView(Ui.text(this,"Only use offline Wi-Fi transfer when cloud sync is unavailable. Your vault remains encrypted during transfer.",12,Ui.MUTED,false));
-        b.addView(Ui.button(this,"Offline transfer & advanced options ▾",false,
+        advanced.addView(Ui.text(this,"Optional local transfer when Internet is unavailable.",12,Ui.MUTED,false));
+        b.addView(Ui.button(this,"Offline Wi-Fi transfer (optional) ▾",false,
             ()->advanced.setVisibility(advanced.getVisibility()==View.GONE?View.VISIBLE:View.GONE)));
         b.addView(advanced);
         hub[0]=dialog("Sync & Devices",b);
@@ -355,7 +354,7 @@ public final class MainActivity extends Activity {
     private void cloudTask(TextView status,Work action,Runnable done){
         if(busy){toast("A vault operation is already running.");return;}
         status.setText("Working… Keep this window open.");String[] failure={null};
-        task(()->{try{action.run();}catch(Exception e){failure[0]=e instanceof IOException?"Cloud could not be reached. Your local vault is preserved. Try again when connected.":e.getMessage();}},()->{if(failure[0]!=null)status.setText(failure[0]);else done.run();});
+        task(()->{try{action.run();}catch(Exception e){String m=e.getMessage();failure[0]=e instanceof IOException?"Cloud could not be reached. Your local vault is preserved. Try again when connected.":(m==null||m.trim().isEmpty()?"Cloud operation failed. Please try again.":m);}},()->{if(failure[0]!=null)status.setText(failure[0]);else done.run();});
     }
     private static void clearCloudFields(android.view.View view){
         if(view instanceof EditText)((EditText)view).setText("");
@@ -472,11 +471,35 @@ public final class MainActivity extends Activity {
         AlertDialog d=dialog("Encrypted cloud sync",b);
         d.setOnDismissListener(x->{dialogs.remove(d);client.close();clearCloudFields(b);cloudOpen=false;nextCloudCheck=0;worker.execute(()->CloudSettingsStore.clear(profile));});
         if(profile!=null){
-            b.addView(Ui.text(this,"Connected to "+profile.optString("email")+". New logins sync automatically when connected. Unlock to apply incoming changes.",13,Ui.MUTED,false));
-            b.addView(Ui.text(this,profile.optString("lastSyncUtc").isEmpty()?"No successful sync yet.":"Last successful sync: "+profile.optString("lastSyncUtc"),12,Ui.MUTED,false));
+            b.addView(Ui.text(this,"Signed in as "+profile.optString("email")+". Every PC and phone on this account shares the exact same vault automatically.",13,Ui.MUTED,false));
+            b.addView(Ui.text(this,profile.optString("lastSyncUtc").isEmpty()?"No successful sync yet.":"Last synced: "+profile.optString("lastSyncUtc"),12,Ui.MUTED,false));
             CheckBox auto=check(b,"Sync automatically on this device",profile.optBoolean("autoSync",true));auto.setOnCheckedChangeListener((button,enabled)->cloudTask(status,()->{synchronized(CloudClient.GATE){JSONObject latest=store.load(profile.getString("vaultId"));if(latest==null)throw new IOException("Cloud is disconnected on this device.");try{latest.put("autoSync",enabled);store.save(latest);profile.put("autoSync",enabled);}finally{CloudSettingsStore.clear(latest);}}},()->{status.setText(enabled?"Automatic sync is on.":"Automatic sync is paused on this device.");if(enabled)nextCloudCheck=0;}));
-            b.addView(Ui.text(this,"Optional analytics is off until you choose it. If enabled, this account contributes daily app version, detected update transitions, sync success/failure, coarse transfer-size buckets, and signup day while opted in. Reports hide groups below five. No vault data, email, device ID, IP address, or raw errors are sent. Turning it off deletes stored analytics events.",12,Ui.MUTED,false));
-            CheckBox analytics=check(b,"Share privacy-safe analytics for this cloud account",profile.optBoolean("analyticsConsent",false));
+            b.addView(Ui.button(this,"Sync now",true,()->cloudRefresh(client,profile,store,status,signedIn->{int[] conflicts={0};cloudTask(status,()->conflicts[0]=client.sync(engine,profile,store,signedIn),()->{String listing=profile.optBoolean("deviceInventoryConsent",false)
+                ?(profile.optString("deviceInventoryState").equals("visible")?" The app session is visible in your account list.":" Session listing will retry on the next successful sync.")
+                :"";
+                String canonicalSlot="";
+                try{canonicalSlot=CloudSnapshot.accountVaultSlot(profile.optString("ownerId"));}catch(Exception ignored){}
+                if(client.lastAccountVaultSlotCount>1&&!profile.optString("vaultSlot").equals(canonicalSlot)){
+                    status.setText("Another device on this account uses a different cloud vault. Sign out and tap Sign in & sync to unify."+listing);
+                }else{
+                    status.setText("Synced successfully. "+conflicts[0]+" conflict copies kept."+listing);
+                }
+                renderList();});})));
+            b.addView(Ui.button(this,"Two-factor authentication (2FA)",false,()->cloudRefresh(client,profile,store,status,signedIn->cloudSecurity(client,signedIn,profile,store))));
+            b.addView(Ui.button(this,"Sign out",false,()->new AlertDialog.Builder(this).setTitle("Sign out of cloud sync?").setMessage("Keep your local vault on this phone and sign out of cloud sync? You can sign back in anytime with your email, cloud password, and master passphrase.").setNegativeButton("Cancel",null).setPositiveButton("Sign out",(x,y)->cloudTask(status,()->{
+                try{
+                    CloudAuth.Session s=client.refresh(profile,store);
+                    client.signOut(s,store);
+                }catch(Exception ignored){
+                    store.forget();
+                }
+            },()->{d.dismiss();toast("Signed out of cloud sync. Local vault unchanged.");})).show()));
+            LinearLayout moreOptions=Ui.column(this);moreOptions.setVisibility(View.GONE);
+            b.addView(Ui.button(this,"More & privacy options ▾",false,()->moreOptions.setVisibility(
+                moreOptions.getVisibility()==View.GONE?View.VISIBLE:View.GONE)));
+            b.addView(moreOptions);
+            moreOptions.addView(Ui.text(this,"Optional analytics is off until you choose it. No vault data, email, device ID, IP address, or raw errors are sent. Turning it off deletes stored analytics events.",12,Ui.MUTED,false));
+            CheckBox analytics=check(moreOptions,"Share privacy-safe analytics for this cloud account",profile.optBoolean("analyticsConsent",false));
             analytics.setContentDescription("Optional account analytics, off by default. Opting out deletes analytics events.");
             final boolean[] changingAnalytics={false};
             analytics.setOnCheckedChangeListener((button,enabled)->{
@@ -503,7 +526,7 @@ public final class MainActivity extends Activity {
                     })))
                     .show();
             });
-            b.addView(Ui.button(this,"Refresh privacy choice",false,()->cloudRefresh(client,profile,store,status,signedIn->cloudTask(status,()->{
+            moreOptions.addView(Ui.button(this,"Refresh privacy choice",false,()->cloudRefresh(client,profile,store,status,signedIn->cloudTask(status,()->{
                 boolean enabled=client.analyticsConsent(signedIn);
                 synchronized(CloudClient.GATE){
                     JSONObject latest=store.load(profile.getString("vaultId"));
@@ -515,8 +538,8 @@ public final class MainActivity extends Activity {
                 changingAnalytics[0]=true;analytics.setChecked(profile.optBoolean("analyticsConsent",false));changingAnalytics[0]=false;
                 status.setText(profile.optBoolean("analyticsConsent",false)?"Privacy analytics is enabled for this account.":"Privacy analytics is off for this account.");
             }))));
-            b.addView(Ui.text(this,"Optional session list: if enabled, your account can show this signed-in app session, its self-reported platform/version, and the last successful sync. It does not identify physical hardware. You can remove it from the list without stopping cloud sync.",12,Ui.MUTED,false));
-            CheckBox inventory=check(b,"Show this app session in my cloud session list",profile.optBoolean("deviceInventoryConsent",false));
+            moreOptions.addView(Ui.text(this,"Optional session list: if enabled, your account can show this signed-in app session, its platform/version, and the last successful sync.",12,Ui.MUTED,false));
+            CheckBox inventory=check(moreOptions,"Show this app session in my cloud session list",profile.optBoolean("deviceInventoryConsent",false));
             inventory.setContentDescription("Optional: show this signed-in Android app session in the cloud account session list");
             final boolean[] changingInventory={false};
             inventory.setOnCheckedChangeListener((button,enabled)->{
@@ -536,7 +559,7 @@ public final class MainActivity extends Activity {
                                 if(enabled){
                                     String version="unknown";
                                     try{version=AndroidUpdater.installed(this).versionName;}catch(Exception ignored){}
-                                    if(version==null||version.isBlank())version="unknown";
+                                    if(version==null||version.trim().isEmpty())version="unknown";
                                     latest.put("deviceInventoryConsent",true)
                                         .put("deviceInventoryPlatform","android")
                                         .put("deviceInventoryOsVersion",Build.VERSION.RELEASE==null?"unknown":Build.VERSION.RELEASE)
@@ -566,55 +589,105 @@ public final class MainActivity extends Activity {
                     })))
                     .show();
             });
-            b.addView(Ui.button(this,"Sync now",true,()->cloudRefresh(client,profile,store,status,signedIn->{int[] conflicts={0};cloudTask(status,()->conflicts[0]=client.sync(engine,profile,store,signedIn),()->{String listing=profile.optBoolean("deviceInventoryConsent",false)
-                ?(profile.optString("deviceInventoryState").equals("visible")?" The app session is visible in your account list.":" Session listing will retry on the next successful sync.")
-                :"";
-                if(client.lastAccountVaultSlotCount>1){
-                    status.setText("⚠ Warning: "+client.lastAccountVaultSlotCount+" separate cloud vaults exist on this account. Tap 'Unify with another device's vault' below so all devices share the exact same passwords."+listing);
-                }else{
-                    status.setText("Synced successfully. "+conflicts[0]+" conflict copies kept."+listing);
-                }
-                renderList();});})));
-            b.addView(Ui.button(this,"Support tickets",false,()->supportTickets(client,profile,store,status)));
-            b.addView(Ui.button(this,"Add new device · PC or phone",true,()->{d.dismiss();approveNewDevice();}));
-            b.addView(Ui.button(this,"Unify with another device's vault",false,()->{d.dismiss();connectToPc("");}));
-            LinearLayout advancedCloud=Ui.column(this);advancedCloud.setVisibility(View.GONE);
-            b.addView(Ui.button(this,"Security & advanced cloud options ▾",false,()->advancedCloud.setVisibility(
-                advancedCloud.getVisibility()==View.GONE?View.VISIBLE:View.GONE)));
-            b.addView(advancedCloud);
-            advancedCloud.addView(Ui.button(this,"Cloud account security · 2FA",false,()->cloudRefresh(client,profile,store,status,signedIn->cloudSecurity(client,signedIn,profile,store))));
-            advancedCloud.addView(Ui.button(this,"Copy legacy recovery code · keep private",false,()->{try{copy(CloudSnapshot.pairing(profile));status.setText("Permanent cloud recovery key copied; keep private. The clipboard clears in 20 seconds.");}catch(Exception e){Ui.error(this,e);}}));
-            advancedCloud.addView(Ui.text(this,"This legacy recovery code contains a permanent key. Normally use Add new device instead.",12,Ui.MUTED,false));
-            advancedCloud.addView(Ui.button(this,"Disconnect this device",false,()->new AlertDialog.Builder(this).setTitle("Disconnect cloud?").setMessage("Keep your local vault and encrypted cloud backups, and sign out this cloud session? Keep another connected device or your recovery code first.").setNegativeButton("Cancel",null).setPositiveButton("Disconnect",(x,y)->cloudRefresh(client,profile,store,status,signedIn->cloudTask(status,()->client.signOut(signedIn,store),()->{d.dismiss();toast("Cloud session signed out. Previously issued access tokens expire normally. Local vault unchanged.");}))).show()));
-            advancedCloud.addView(Ui.button(this,"Forget local cloud settings (offline)",false,()->new AlertDialog.Builder(this).setTitle("Forget cloud settings?").setMessage("This forgets your recovery key and saved sign-in on this phone. It does not revoke server sessions or remove cloud backups. Keep another connected device or your recovery code first.").setNegativeButton("Cancel",null).setPositiveButton("Forget",(x,y)->cloudTask(status,store::forget,()->{d.dismiss();toast("Local settings forgotten; server session not revoked.");})).show()));
+            moreOptions.addView(Ui.button(this,"Support tickets",false,()->supportTickets(client,profile,store,status)));
+            moreOptions.addView(Ui.button(this,"Copy legacy recovery code · keep private",false,()->{try{copy(CloudSnapshot.pairing(profile));status.setText("Permanent cloud recovery key copied; keep private. The clipboard clears in 20 seconds.");}catch(Exception e){Ui.error(this,e);}}));
+            moreOptions.addView(Ui.button(this,"Forget local cloud settings (offline)",false,()->new AlertDialog.Builder(this).setTitle("Forget cloud settings?").setMessage("This forgets your saved sign-in on this phone without contacting the server. Your local vault is kept.").setNegativeButton("Cancel",null).setPositiveButton("Forget",(x,y)->cloudTask(status,store::forget,()->{d.dismiss();toast("Local settings forgotten. Local vault unchanged.");})).show()));
         }else{
-            b.addView(Ui.text(this,"Create a Lockvyn cloud account here with your own email. Use that same account on all of your Windows PCs and phones at the same time.",13,Ui.MUTED,false));
-            b.addView(Ui.text(this,"Your offline vault needs no account. The cloud password is separate from your master passphrase.",12,Ui.MUTED,false));
-            EditText email=Ui.field(b,"Cloud account email","",false,320),password=Ui.field(b,"Separate cloud password (16+ characters)","",true,1024);
+            b.addView(Ui.text(this,"Sign in once with your cloud account. Every PC and phone signed into the same account automatically shares the exact same vault.",13,Ui.MUTED,false));
+            EditText email=Ui.field(b,"Cloud account email","",false,320),password=Ui.field(b,"Cloud account password (16+ characters)","",true,1024);
             email.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
             LinearLayout accountAdvanced=Ui.column(this);accountAdvanced.setVisibility(View.GONE);
-            EditText code=Ui.field(accountAdvanced,"Other device's cloud recovery code · advanced","",true,1024);
-            EditText confirmation=Ui.field(accountAdvanced,"Email confirmation code (if shown in your email)","",true,10);confirmation.setInputType(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_VARIATION_PASSWORD);
-            b.addView(Ui.text(this,"First device: create and confirm a cloud account, then start a new cloud vault. To join from another connected PC or phone, open Add new device there and tap Connect below.",12,Ui.MUTED,false));
-            b.addView(Ui.button(this,"Connect to another device · PC or phone",true,()->{d.dismiss();connectToPc("");}));
-            b.addView(Ui.button(this,"Create cloud account",false,()->{String secret=password.getText().toString(),address=email.getText().toString().trim();password.setText("");cloudTask(status,()->client.signUp(address,secret),()->status.setText("Confirm the account using your email, then sign in below. Local vault unchanged."));}));
+            EditText code=Ui.field(accountAdvanced,"Legacy cloud recovery code (BVCLOUD1:…)","",true,1024);
+            EditText confirmation=Ui.field(accountAdvanced,"Email confirmation code (from your inbox)","",true,10);confirmation.setInputType(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+            b.addView(Ui.button(this,"Sign in & sync",true,()->{
+                String address=email.getText().toString().trim(),secret=password.getText().toString();
+                if(address.isEmpty()||secret.isEmpty()){status.setText("Enter your cloud email and cloud password.");return;}
+                password.setText("");
+                CloudAuth.Session[] session={null};
+                cloudTask(status,()->session[0]=client.signIn(address,secret),()->cloudAssure(client,session[0],null,store,status,false,signedIn->{
+                    if(!d.isShowing())return;
+                    LinearLayout mb=Ui.column(this);
+                    mb.addView(Ui.text(this,"Enter your vault master passphrase to link this phone to your cloud vault. It stays on this device and is never sent to the server.",13,Ui.MUTED,false));
+                    EditText master=Ui.field(mb,"Vault master passphrase","",true,1024);
+                    TextView mStatus=Ui.text(this,"Ready.",12,Ui.MUTED,false);
+                    mb.addView(mStatus);
+                    AlertDialog md=dialog("Confirm vault master passphrase",mb);
+                    md.setOnDismissListener(mx->{dialogs.remove(md);clearCloudFields(mb);});
+                    mb.addView(Ui.button(this,"Sync vault",true,()->{
+                        String masterPass=master.getText().toString();
+                        if(masterPass.isEmpty()){mStatus.setText("Enter your vault master passphrase.");return;}
+                        master.setText("");
+                        boolean[] has2Fa={true};
+                        String[] summary={"Connected! All devices on this account now share the exact same vault."};
+                        String[] finalVaultId={localVaultId};
+                        cloudTask(mStatus,()->{
+                            if(!active||stamp!=epoch||!engine.isOpen())throw new IOException("Cloud operation cancelled.");
+                            String slot=CloudSnapshot.accountVaultSlot(signedIn.owner);
+                            String recoveryKey=CloudSnapshot.deriveAccountRecoveryKey(signedIn.owner,masterPass);
+                            List<byte[]> remote=client.fetchVaultSnapshots(slot,recoveryKey,null,signedIn);
+                            try{
+                                if(remote.isEmpty()){
+                                    engine.verifyPassword(masterPass);
+                                    JSONObject next=new JSONObject()
+                                        .put("version",1).put("ownerId",signedIn.owner).put("vaultId",localVaultId)
+                                        .put("vaultSlot",slot).put("deviceSlot",UUID.randomUUID().toString())
+                                        .put("recoveryKey",recoveryKey).put("refreshToken",signedIn.refresh)
+                                        .put("email",address).put("lastSyncUtc","").put("autoSync",true);
+                                    try{store.writePending(null);store.save(next);client.sync(engine,next,store,signedIn);}
+                                    finally{CloudSettingsStore.clear(next);}
+                                }else{
+                                    String remoteVaultId=VaultEngine.parse(remote.get(0)).getString("vaultId");
+                                    finalVaultId[0]=remoteVaultId;
+                                    if(remoteVaultId.equals(localVaultId)){
+                                        engine.mergeCloud(remote);
+                                        JSONObject next=new JSONObject()
+                                            .put("version",1).put("ownerId",signedIn.owner).put("vaultId",localVaultId)
+                                            .put("vaultSlot",slot).put("deviceSlot",UUID.randomUUID().toString())
+                                            .put("recoveryKey",recoveryKey).put("refreshToken",signedIn.refresh)
+                                            .put("email",address).put("lastSyncUtc","").put("autoSync",true);
+                                        try{store.writePending(null);store.save(next);client.sync(engine,next,store,signedIn);}
+                                        finally{CloudSettingsStore.clear(next);}
+                                    }else{
+                                        int imported=VaultEngine.switchToUnifiedCloudVault(Store.vault(MainActivity.this),engine,remote,masterPass,Store.device(MainActivity.this));
+                                        engine.open(masterPass);Biometrics.disable(MainActivity.this);
+                                        JSONObject next=new JSONObject()
+                                            .put("version",1).put("ownerId",signedIn.owner).put("vaultId",remoteVaultId)
+                                            .put("vaultSlot",slot).put("deviceSlot",UUID.randomUUID().toString())
+                                            .put("recoveryKey",recoveryKey).put("refreshToken",signedIn.refresh)
+                                            .put("email",address).put("lastSyncUtc","").put("autoSync",true);
+                                        try{store.writePending(null);store.save(next);client.sync(engine,next,store,signedIn);}
+                                        finally{CloudSettingsStore.clear(next);}
+                                        summary[0]="Synced with your account vault!"+(imported>0?" "+imported+" local login(s) merged.":"")+" Previous local vault backed up.";
+                                    }
+                                }
+                                try{has2Fa[0]=client.auth.factors(signedIn).hasVerified;}catch(Exception ignored){}
+                            }finally{for(byte[] s:remote)Arrays.fill(s,(byte)0);}
+                        },()->{
+                            if(md.isShowing())md.dismiss();
+                            if(d.isShowing())d.dismiss();
+                            showVault();
+                            toast(summary[0]);
+                            if(!has2Fa[0])offer2FaSetup(signedIn,finalVaultId[0]);
+                        });
+                    }));
+                }));
+            }));
+            b.addView(Ui.button(this,"Create cloud account",false,()->{
+                String secret=password.getText().toString(),address=email.getText().toString().trim();password.setText("");
+                cloudTask(status,()->client.signUp(address,secret),()->{
+                    accountAdvanced.setVisibility(View.VISIBLE);
+                    status.setText("Account created! Check your email for the confirmation link or code, confirm below, then tap Sign in & sync.");
+                });
+            }));
+            accountAdvanced.addView(Ui.button(this,"Confirm email code",false,()->{String digits=confirmation.getText().toString().trim(),address=email.getText().toString().trim();confirmation.setText("");cloudTask(status,()->client.auth.verifyEmail(address,digits),()->status.setText("Email confirmed! Enter your cloud password above and tap Sign in & sync."));}));
             accountAdvanced.addView(Ui.button(this,"Resend confirmation email",false,()->{String address=email.getText().toString().trim();cloudTask(status,()->client.resendConfirmation(address),()->status.setText("If the account is awaiting confirmation, check your email including Spam. Wait at least 60 seconds before requesting another message."));}));
-            accountAdvanced.addView(Ui.button(this,"Confirm email code",false,()->{String digits=confirmation.getText().toString().trim(),address=email.getText().toString().trim();confirmation.setText("");cloudTask(status,()->client.auth.verifyEmail(address,digits),()->status.setText("Email confirmed. Enter your cloud password and sign in below. 2FA is checked separately."));}));
-            for(boolean existing:new boolean[]{false,true})(existing?accountAdvanced:b).addView(Ui.button(this,existing?"Join this vault's existing cloud":"Start a new cloud vault",!existing,()->{
+            accountAdvanced.addView(Ui.button(this,"Join with legacy recovery code",false,()->{
                 String address=email.getText().toString().trim(),secret=password.getText().toString(),pairingCode=code.getText().toString().trim();password.setText("");code.setText("");
                 CloudAuth.Session[] session={null};cloudTask(status,()->session[0]=client.signIn(address,secret),()->cloudAssure(client,session[0],null,store,status,false,signedIn->cloudTask(status,()->{
                     if(!active||stamp!=epoch)throw new IOException("Cloud operation cancelled.");
-                    if(!existing){
-                        Set<String> slots=client.accountVaultSlots(signedIn);
-                        if(!slots.isEmpty())throw new Exception("This cloud account already has a synced vault on another device. Tap 'Connect to another device · PC or phone' so all your devices share the exact same passwords.");
-                    }
-                    JSONObject pairing=existing?CloudSnapshot.pairing(pairingCode,localVaultId,signedIn.owner):null;
-                    JSONObject next=new JSONObject().put("version",1).put("ownerId",signedIn.owner).put("vaultId",localVaultId).put("vaultSlot",pairing==null?UUID.randomUUID().toString():pairing.getString("vaultSlot")).put("deviceSlot",UUID.randomUUID().toString()).put("recoveryKey",pairing==null?CloudSnapshot.newKey():pairing.getString("recoveryKey")).put("refreshToken",signedIn.refresh).put("email",address).put("lastSyncUtc","").put("autoSync",true);
-                    try{
-                        store.writePending(null);
-                        store.save(next);
-                        client.sync(engine,next,store,signedIn);
-                    }finally{CloudSettingsStore.clear(next);}
+                    JSONObject pairing=CloudSnapshot.pairing(pairingCode,localVaultId,signedIn.owner);
+                    JSONObject next=new JSONObject().put("version",1).put("ownerId",signedIn.owner).put("vaultId",localVaultId).put("vaultSlot",pairing.getString("vaultSlot")).put("deviceSlot",UUID.randomUUID().toString()).put("recoveryKey",pairing.getString("recoveryKey")).put("refreshToken",signedIn.refresh).put("email",address).put("lastSyncUtc","").put("autoSync",true);
+                    try{store.writePending(null);store.save(next);client.sync(engine,next,store,signedIn);}finally{CloudSettingsStore.clear(next);}
                 },()->{d.dismiss();cloud();})));
             }));
             b.addView(Ui.button(this,"Email verification & legacy recovery ▾",false,()->
@@ -622,6 +695,76 @@ public final class MainActivity extends Activity {
             b.addView(accountAdvanced);
         }
         Ui.gap(b,12);b.addView(status);
+    }
+    private void offer2FaSetup(CloudAuth.Session signedIn,String vaultId){
+        if(!active||!engine.isOpen())return;
+        new AlertDialog.Builder(this)
+            .setTitle("Protect your account with 2FA?")
+            .setMessage("Your vault is now synced, but two-factor authentication (2FA) is not turned on yet.\n\nWe recommend enabling 2FA now so nobody can sign into your account with just a password.")
+            .setNegativeButton("Later",null)
+            .setPositiveButton("Enable 2FA now",(x,y)->{
+                CloudSettingsStore store=new CloudSettingsStore(this);
+                int stamp=epoch;
+                CloudClient client=new CloudClient(()->{if(!active||stamp!=epoch||!engine.isOpen())throw new IOException("Cloud operation cancelled.");},getPackageVersion());
+                try{
+                    JSONObject profile=store.load(vaultId);
+                    if(profile!=null)cloudSecurity(client,signedIn,profile,store);
+                    else client.close();
+                }catch(Exception e){client.close();Ui.error(this,e);}
+            }).show();
+    }
+    private void signInToCloudVault(){
+        if(busy)return;
+        if(Store.vault(this).exists()){toast("A vault already exists on this phone. Unlock it, then open Sync → Sign in & sync.");return;}
+        int stamp=epoch;CloudSettingsStore store=new CloudSettingsStore(this);
+        CloudClient client=new CloudClient(()->{if(!active||stamp!=epoch)throw new IOException("Cloud operation cancelled.");},getPackageVersion());
+        LinearLayout b=Ui.column(this);
+        b.addView(Ui.text(this,"Sign in with your cloud account and enter your vault master passphrase. Your synced vault downloads and unlocks automatically — no other device needed.",13,Ui.MUTED,false));
+        EditText email=Ui.field(b,"Cloud account email","",false,320),
+            account=Ui.field(b,"Cloud account password","",true,1024),
+            master=Ui.field(b,"Vault master passphrase","",true,1024);
+        email.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+        TextView status=Ui.text(this,"Ready.",13,Ui.MUTED,false);b.addView(status);
+        AlertDialog d=dialog("Sign in to cloud vault",b);
+        d.setOnDismissListener(x->{dialogs.remove(d);client.close();clearCloudFields(b);});
+        b.addView(Ui.button(this,"Sign in & restore vault",true,()->{
+            String address=email.getText().toString().trim(),secret=account.getText().toString(),passphrase=master.getText().toString();
+            if(address.isEmpty()||secret.isEmpty()||passphrase.isEmpty()){status.setText("Enter your cloud email, cloud password, and vault master passphrase.");return;}
+            account.setText("");master.setText("");
+            CloudAuth.Session[] session={null};
+            cloudTask(status,()->session[0]=client.signIn(address,secret),()->cloudAssure(client,session[0],null,store,status,false,verified->{
+                boolean[] has2Fa={true};
+                String[] restoredVaultId={""};
+                cloudTask(status,()->{
+                    if(!active||stamp!=epoch)throw new IOException("Cloud operation cancelled.");
+                    if(Store.vault(MainActivity.this).exists())throw new IOException("A vault was created on this phone. No data was replaced.");
+                    String slot=CloudSnapshot.accountVaultSlot(verified.owner);
+                    String recoveryKey=CloudSnapshot.deriveAccountRecoveryKey(verified.owner,passphrase);
+                    List<byte[]> snapshots=client.fetchVaultSnapshots(slot,recoveryKey,null,verified);
+                    if(snapshots.isEmpty())throw new Exception("No cloud vault was found for this account yet. Sign in on a device that has your vault first, or check your master passphrase.");
+                    try{
+                        restoredVaultId[0]=VaultEngine.parse(snapshots.get(0)).getString("vaultId");
+                        VaultEngine.importNew(Store.vault(MainActivity.this),snapshots.get(0),passphrase,Store.device(MainActivity.this));
+                        engine.open(passphrase);engine.revokeTrust();
+                        if(snapshots.size()>1)engine.mergeCloud(snapshots.subList(1,snapshots.size()));
+                        JSONObject profile=new JSONObject()
+                            .put("version",1).put("ownerId",verified.owner).put("vaultId",restoredVaultId[0])
+                            .put("vaultSlot",slot).put("deviceSlot",UUID.randomUUID().toString())
+                            .put("recoveryKey",recoveryKey).put("refreshToken",verified.refresh)
+                            .put("email",address).put("lastSyncUtc","").put("autoSync",true);
+                        try{store.writePending(null);store.save(profile);client.sync(engine,profile,store,verified);}
+                        finally{CloudSettingsStore.clear(profile);}
+                        try{has2Fa[0]=client.auth.factors(verified).hasVerified;}catch(Exception ignored){}
+                    }finally{for(byte[] s:snapshots)Arrays.fill(s,(byte)0);}
+                },()->{
+                    if(d.isShowing())d.dismiss();
+                    showVault();
+                    toast("Cloud vault restored! Automatic sync is enabled.");
+                    if(!has2Fa[0]&&!restoredVaultId[0].isEmpty())offer2FaSetup(verified,restoredVaultId[0]);
+                });
+            }));
+        }));
+        b.addView(Ui.button(this,"Restore with legacy recovery code (advanced)",false,()->{d.dismiss();joinCloud("");}));
     }
     /** Approver mode on Android: any connected phone can approve another Windows PC or Android phone. */
     private void approveNewDevice(){

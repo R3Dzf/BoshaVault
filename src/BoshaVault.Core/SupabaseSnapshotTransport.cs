@@ -38,7 +38,13 @@ public sealed class SupabaseSnapshotTransport(HttpClient http, Uri projectUrl,
 
     public async Task<CloudSyncStatus> GetCloudSyncStatusAsync(CancellationToken ct = default)
     {
-        byte[] response=await InventoryRpcAsync("lockvyn_cloud_sync_status",new { },ct);
+        using var req = await MakeRequest(HttpMethod.Post, "rest/v1/rpc/lockvyn_cloud_sync_status", ct);
+        req.Content = new StringContent("{}", Encoding.UTF8, "application/json");
+        using var res = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (res.StatusCode == System.Net.HttpStatusCode.NotFound)
+            return new(false, 0, 0, 67_108_864L, 67_108_864L);
+        if (!res.IsSuccessStatusCode) throw new VaultException("Cloud session inventory could not be updated.");
+        byte[] response = await SupabaseCloudAccount.ReadBounded(res.Content, 8192, ct);
         try
         {
             using var json=JsonDocument.Parse(response,new JsonDocumentOptions{MaxDepth=4});

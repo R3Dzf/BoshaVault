@@ -353,6 +353,12 @@ try
             File.WriteAllBytes(folder+"/dotnet.cloud",CloudSnapshotCodec.Seal(f.ExportEncrypted(),recovery,cloudProfile.VaultSlot,cloudProfile.DeviceSlot));
             File.WriteAllText(folder+"/cloud-pairing.txt",CloudPairing.Encode(cloudProfile));
             File.WriteAllText(folder+"/cloud-profile.json",JsonSerializer.Serialize(cloudProfile,CloudPairing.Json));
+            File.WriteAllText(folder+"/account-derivation.json",JsonSerializer.Serialize(new {
+                ownerId=cloudProfile.OwnerId.ToString("D"),
+                passphrase=password,
+                accountVaultSlot=CloudSnapshotCodec.AccountVaultSlot(cloudProfile.OwnerId).ToString("D"),
+                accountRecoveryKey=await CloudSnapshotCodec.DeriveAccountRecoveryKeyAsync(cloudProfile.OwnerId,password)
+            }));
         } finally {CryptographicOperations.ZeroMemory(recovery);cloudProfile.Clear();}
     }
     if (args.Length > 0 && args[0] == "--verify-java")
