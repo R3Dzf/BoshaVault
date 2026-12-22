@@ -365,6 +365,103 @@ public sealed class VaultSession : IDisposable
                 if (File.Exists(file)) File.Delete(file);
         }
     }
+
+    public sealed record RestoreResult(VaultSession Session, int ActiveLogins, string SafetyBackupPath);
+
+    /// <summary>Lists automatic local backups (pre-switch, pre-restore, and .previous) newest first.</summary>
+    public static IReadOnlyList<FileInfo> ListAutomaticBackups(string path)
+    {
+        string full = System.IO.Path.GetFullPath(path);
+        string? dir = System.IO.Path.GetDirectoryName(full);
+        if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return [];
+        string fileName = System.IO.Path.GetFileName(full);
+        var results = new List<FileInfo>();
+        foreach (string candidate in Directory.EnumerateFiles(dir))
+        {
+            string name = System.IO.Path.GetFileName(candidate);
+            bool match = name.Equals(fileName + ".previous", StringComparison.OrdinalIgnoreCase)
+                || (name.Contains(".before-switch-", StringComparison.OrdinalIgnoreCase) && name.EndsWith(".boshavault", StringComparison.OrdinalIgnoreCase))
+                || (name.Contains(".before-restore-", StringComparison.OrdinalIgnoreCase) && name.EndsWith(".boshavault", StringComparison.OrdinalIgnoreCase));
+            if (match) results.Add(new FileInfo(candidate));
+        }
+        return results.OrderByDescending(f => f.LastWriteTimeUtc).ToList();
+    }
+
+    /// <summary>Re-seals this vault under a fresh vaultId with the same master passphrase so stale devices cannot merge old data back in.</summary>
+    public async Task RotateVaultIdentityAsync(string password)
+    {
+        EnsureOpen();
+        await VerifyPasswordAsync(password);
+        var nextEnv = new VaultEnvelope
+        {
+            VaultId = Guid.NewGuid().ToString(),
+            KeyEpoch = 1,
+            Kdf = new() { Salt = Convert.ToBase64String(RandomNumberGenerator.GetBytes(16)) }
+        };
+        byte[] nextSecret = RandomNumberGenerator.GetBytes(32);
+        byte[] kek = await VaultCodec.DeriveKey(password, nextEnv.Kdf);
+        try
+        {
+            nextEnv.Wrap = VaultCodec.Encrypt(kek, nextSecret, VaultCodec.WrapAad(nextEnv));
+            var candidate = CloneData();
+            candidate.VaultId = nextEnv.VaultId;
+            candidate.Revision++;
+            byte[] bytes = VaultCodec.Seal(nextEnv, candidate, nextSecret);
+            AtomicWrite(Path, bytes, fileHash, false);
+            if (File.Exists(Path + ".previous")) File.Delete(Path + ".previous");
+            CryptographicOperations.ZeroMemory(key!);
+            key = nextSecret; nextSecret = [];
+            envelope = nextEnv;
+            var prev = Data; Data = candidate; fileHash = SHA256.HashData(bytes);
+            ClearData(prev);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(kek);
+            if (nextSecret.Length > 0) CryptographicOperations.ZeroMemory(nextSecret);
+        }
+    }
+
+    /// <summary>Restores a verified encrypted backup over the active vault after saving a safety copy of the current vault.</summary>
+    public static async Task<RestoreResult> RestoreFromBackupFileAsync(
+        string path, VaultSession currentSession, string backupPath, string backupPassword,
+        string deviceId, bool freshVaultId = false)
+    {
+        if (!File.Exists(backupPath)) throw new VaultException("Backup file was not found.");
+        byte[] oldEncrypted = currentSession.ExportEncrypted();
+        byte[] backupBytes = ReadBounded(backupPath);
+        string staged = path + "." + Guid.NewGuid().ToString("N") + ".restore";
+        Directory.CreateDirectory(System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(path))!);
+        try
+        {
+            AtomicWrite(staged, backupBytes, null, false);
+            int activeCount;
+            byte[] verified;
+            using (var check = await Open(staged, backupPassword, deviceId))
+            {
+                if (freshVaultId) await check.RotateVaultIdentityAsync(backupPassword);
+                activeCount = check.Data.Entries.Count(e => !e.Deleted && !e.Purged);
+                verified = check.ExportEncrypted();
+            }
+            string safetyPath = path + ".before-restore-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + ".boshavault";
+            try
+            {
+                AtomicWrite(safetyPath, oldEncrypted, null, false);
+                AtomicWrite(path, verified, currentSession.fileHash, false);
+                if (File.Exists(path + ".previous")) File.Delete(path + ".previous");
+            }
+            finally { CryptographicOperations.ZeroMemory(verified); }
+            var reopened = await Open(path, backupPassword, deviceId);
+            return new RestoreResult(reopened, activeCount, safetyPath);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(oldEncrypted);
+            CryptographicOperations.ZeroMemory(backupBytes);
+            foreach (string file in new[] { staged, staged + ".lock", staged + ".previous" })
+                if (File.Exists(file)) File.Delete(file);
+        }
+    }
     private VaultData CloneData() => JsonSerializer.Deserialize<VaultData>(JsonSerializer.Serialize(Data, JsonOptions.Strict), JsonOptions.Strict)!;
     private void Commit(VaultData candidate, bool keepPrevious = true)
     {

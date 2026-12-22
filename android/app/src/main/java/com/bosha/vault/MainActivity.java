@@ -341,14 +341,111 @@ public final class MainActivity extends Activity {
         if(!engine.isOpen()||busy)return;
         LinearLayout b=Ui.column(this);
         b.addView(Ui.text(this,"Export a private encrypted backup to a location you control. Import safely merges a backup instead of silently overwriting your current vault.",14,Ui.MUTED,false));
+        final AlertDialog[] hub={null};
         b.addView(Ui.button(this,"Export encrypted backup",true,()->{
             try{exportBytes=engine.export();startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/octet-stream")
                 .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE,"Lockvyn.boshavault"),11);}
             catch(Exception e){Ui.error(this,e);}
         }));
         b.addView(Ui.button(this,"Import / restore encrypted backup",false,this::chooseImport));
+        b.addView(Ui.button(this,"Recover automatic local backup",false,()->{if(hub[0]!=null)hub[0].dismiss();recoverAutomaticBackup();}));
         b.addView(Ui.text(this,"Save a copy away from this phone. A lost master passphrase cannot be recovered by support.",12,Ui.MUTED,false));
-        dialog("Backup & Restore",b);
+        hub[0]=dialog("Backup & Restore",b);
+    }
+    private void recoverAutomaticBackup(){
+        if(!engine.isOpen()||busy)return;
+        List<File> backups=VaultEngine.listAutomaticBackups(Store.vault(this));
+        LinearLayout b=Ui.column(this);
+        if(backups.isEmpty()){
+            b.addView(Ui.text(this,"No automatic backups were found on this phone yet. Lockvyn automatically saves a local backup before syncing or switching vaults.",13,Ui.MUTED,false));
+            dialog("Recover automatic backup",b);
+            return;
+        }
+        b.addView(Ui.text(this,"Choose a saved automatic backup from this phone. Your current vault will also be backed up before restoring.",13,Ui.MUTED,false));
+        java.text.SimpleDateFormat fmt=new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm",Locale.US);
+        List<String> labels=new ArrayList<>();
+        for(File f:backups){
+            String kind=f.getName().endsWith(".previous")?"Before last sync":f.getName().contains(".before-switch-")?"Before vault switch":"Before restore";
+            labels.add(kind+" · "+fmt.format(new Date(f.lastModified())));
+        }
+        Spinner picker=new Spinner(this);
+        picker.setAdapter(new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,labels));
+        b.addView(picker);
+        EditText master=Ui.field(b,"Vault master passphrase","",true,1024);
+        TextView status=Ui.text(this,"Ready.",13,Ui.MUTED,false);
+        b.addView(status);
+        final CloudSettingsStore store=new CloudSettingsStore(this);
+        final int stamp=epoch;
+        final CloudClient client=new CloudClient(()->{if(!active||stamp!=epoch||!engine.isOpen())throw new IOException("Cloud operation cancelled.");},getPackageVersion());
+        AlertDialog d=dialog("Recover automatic backup",b);
+        d.setOnDismissListener(x->{dialogs.remove(d);client.close();clearCloudFields(b);});
+        b.addView(Ui.button(this,"Restore backup & replace cloud",true,()->{
+            int idx=picker.getSelectedItemPosition();
+            if(idx<0||idx>=backups.size())return;
+            String pass=master.getText().toString();
+            if(pass.isEmpty()){status.setText("Enter your vault master passphrase.");return;}
+            File chosen=backups.get(idx);
+            master.setText("");
+            JSONObject oldProfile=null;
+            try{oldProfile=store.load(engine.snapshot().getString("vaultId"));}catch(Exception ignored){}
+            final JSONObject connectedProfile=oldProfile;
+            if(connectedProfile!=null){
+                cloudRefresh(client,connectedProfile,store,status,signedIn->{
+                    int[] count={0};
+                    cloudTask(status,()->{
+                        try{
+                            if(!active||stamp!=epoch||!engine.isOpen())throw new IOException("Cloud operation cancelled.");
+                            count[0]=VaultEngine.restoreFromBackupFile(Store.vault(MainActivity.this),engine,chosen,pass,Store.device(MainActivity.this),true);
+                            engine.open(pass);Biometrics.disable(MainActivity.this);
+                            String newVaultId=engine.snapshot().getString("vaultId");
+                            String slot=CloudSnapshot.accountVaultSlot(signedIn.owner);
+                            String recoveryKey=CloudSnapshot.deriveAccountRecoveryKey(signedIn.owner,pass);
+                            client.deleteVaultSlot(slot,signedIn);
+                            JSONObject next=new JSONObject()
+                                .put("version",1).put("ownerId",signedIn.owner).put("vaultId",newVaultId)
+                                .put("vaultSlot",slot).put("deviceSlot",UUID.randomUUID().toString())
+                                .put("recoveryKey",recoveryKey).put("refreshToken",signedIn.refresh)
+                                .put("email",connectedProfile.optString("email","")).put("lastSyncUtc","").put("autoSync",true);
+                            try{store.writePending(null);store.save(next);client.sync(engine,next,store,signedIn);}
+                            finally{CloudSettingsStore.clear(next);}
+                        }finally{CloudSettingsStore.clear(connectedProfile);}
+                    },()->{
+                        if(d.isShowing())d.dismiss();
+                        showVault();
+                        toast("Restored "+count[0]+" logins and replaced the cloud vault! On your PC, sign out & sign in and choose 'Use cloud vault (replace this PC)'.");
+                    });
+                });
+            }else{
+                int[] count={0};
+                cloudTask(status,()->{
+                    count[0]=VaultEngine.restoreFromBackupFile(Store.vault(MainActivity.this),engine,chosen,pass,Store.device(MainActivity.this),true);
+                    engine.open(pass);Biometrics.disable(MainActivity.this);
+                    store.forget();
+                },()->{
+                    if(d.isShowing())d.dismiss();
+                    showVault();
+                    toast("Restored "+count[0]+" logins locally! Open Sync → Sign in & sync and choose 'Keep THIS phone's vault (replace cloud)'.");
+                });
+            }
+        }));
+        b.addView(Ui.button(this,"Restore on this phone only (offline)",false,()->{
+            int idx=picker.getSelectedItemPosition();
+            if(idx<0||idx>=backups.size())return;
+            String pass=master.getText().toString();
+            if(pass.isEmpty()){status.setText("Enter your vault master passphrase.");return;}
+            File chosen=backups.get(idx);
+            master.setText("");
+            int[] count={0};
+            cloudTask(status,()->{
+                count[0]=VaultEngine.restoreFromBackupFile(Store.vault(MainActivity.this),engine,chosen,pass,Store.device(MainActivity.this),false);
+                engine.open(pass);Biometrics.disable(MainActivity.this);
+                store.forget();
+            },()->{
+                if(d.isShowing())d.dismiss();
+                showVault();
+                toast("Restored "+count[0]+" logins on this phone (cloud disconnected).");
+            });
+        }));
     }
 
     private void cloudTask(TextView status,Work action,Runnable done){
@@ -618,27 +715,32 @@ public final class MainActivity extends Activity {
                         if(masterPass.isEmpty()){mStatus.setText("Enter your vault master passphrase.");return;}
                         master.setText("");
                         boolean[] has2Fa={true};
+                        boolean[] needsChoice={false};
                         String[] summary={"Connected! All devices on this account now share the exact same vault."};
                         String[] finalVaultId={localVaultId};
+                        String[] slotHolder={""};
+                        String[] keyHolder={""};
+                        Object[] remoteHolder={null};
                         cloudTask(mStatus,()->{
                             if(!active||stamp!=epoch||!engine.isOpen())throw new IOException("Cloud operation cancelled.");
                             String slot=CloudSnapshot.accountVaultSlot(signedIn.owner);
                             String recoveryKey=CloudSnapshot.deriveAccountRecoveryKey(signedIn.owner,masterPass);
+                            slotHolder[0]=slot;keyHolder[0]=recoveryKey;
                             List<byte[]> remote=client.fetchVaultSnapshots(slot,recoveryKey,null,signedIn);
-                            try{
-                                if(remote.isEmpty()){
-                                    engine.verifyPassword(masterPass);
-                                    JSONObject next=new JSONObject()
-                                        .put("version",1).put("ownerId",signedIn.owner).put("vaultId",localVaultId)
-                                        .put("vaultSlot",slot).put("deviceSlot",UUID.randomUUID().toString())
-                                        .put("recoveryKey",recoveryKey).put("refreshToken",signedIn.refresh)
-                                        .put("email",address).put("lastSyncUtc","").put("autoSync",true);
-                                    try{store.writePending(null);store.save(next);client.sync(engine,next,store,signedIn);}
-                                    finally{CloudSettingsStore.clear(next);}
-                                }else{
-                                    String remoteVaultId=VaultEngine.parse(remote.get(0)).getString("vaultId");
-                                    finalVaultId[0]=remoteVaultId;
-                                    if(remoteVaultId.equals(localVaultId)){
+                            if(remote.isEmpty()){
+                                engine.verifyPassword(masterPass);
+                                JSONObject next=new JSONObject()
+                                    .put("version",1).put("ownerId",signedIn.owner).put("vaultId",localVaultId)
+                                    .put("vaultSlot",slot).put("deviceSlot",UUID.randomUUID().toString())
+                                    .put("recoveryKey",recoveryKey).put("refreshToken",signedIn.refresh)
+                                    .put("email",address).put("lastSyncUtc","").put("autoSync",true);
+                                try{store.writePending(null);store.save(next);client.sync(engine,next,store,signedIn);}
+                                finally{CloudSettingsStore.clear(next);}
+                            }else{
+                                String remoteVaultId=VaultEngine.parse(remote.get(0)).getString("vaultId");
+                                finalVaultId[0]=remoteVaultId;
+                                if(remoteVaultId.equals(localVaultId)){
+                                    try{
                                         engine.mergeCloud(remote);
                                         JSONObject next=new JSONObject()
                                             .put("version",1).put("ownerId",signedIn.owner).put("vaultId",localVaultId)
@@ -647,27 +749,77 @@ public final class MainActivity extends Activity {
                                             .put("email",address).put("lastSyncUtc","").put("autoSync",true);
                                         try{store.writePending(null);store.save(next);client.sync(engine,next,store,signedIn);}
                                         finally{CloudSettingsStore.clear(next);}
-                                    }else{
-                                        int imported=VaultEngine.switchToUnifiedCloudVault(Store.vault(MainActivity.this),engine,remote,masterPass,Store.device(MainActivity.this));
-                                        engine.open(masterPass);Biometrics.disable(MainActivity.this);
-                                        JSONObject next=new JSONObject()
-                                            .put("version",1).put("ownerId",signedIn.owner).put("vaultId",remoteVaultId)
-                                            .put("vaultSlot",slot).put("deviceSlot",UUID.randomUUID().toString())
-                                            .put("recoveryKey",recoveryKey).put("refreshToken",signedIn.refresh)
-                                            .put("email",address).put("lastSyncUtc","").put("autoSync",true);
-                                        try{store.writePending(null);store.save(next);client.sync(engine,next,store,signedIn);}
-                                        finally{CloudSettingsStore.clear(next);}
-                                        summary[0]="Synced with your account vault!"+(imported>0?" "+imported+" local login(s) merged.":"")+" Previous local vault backed up.";
-                                    }
+                                    }finally{for(byte[] s:remote)Arrays.fill(s,(byte)0);}
+                                }else{
+                                    remoteHolder[0]=remote;
+                                    needsChoice[0]=true;
                                 }
-                                try{has2Fa[0]=client.auth.factors(signedIn).hasVerified;}catch(Exception ignored){}
-                            }finally{for(byte[] s:remote)Arrays.fill(s,(byte)0);}
+                            }
+                            try{has2Fa[0]=client.auth.factors(signedIn).hasVerified;}catch(Exception ignored){}
                         },()->{
-                            if(md.isShowing())md.dismiss();
-                            if(d.isShowing())d.dismiss();
-                            showVault();
-                            toast(summary[0]);
-                            if(!has2Fa[0])offer2FaSetup(signedIn,finalVaultId[0]);
+                            if(!needsChoice[0]){
+                                if(md.isShowing())md.dismiss();
+                                if(d.isShowing())d.dismiss();
+                                showVault();
+                                toast(summary[0]);
+                                if(!has2Fa[0])offer2FaSetup(signedIn,finalVaultId[0]);
+                                return;
+                            }
+                            @SuppressWarnings("unchecked") List<byte[]> pendingRemote=(List<byte[]>)remoteHolder[0];
+                            LinearLayout cb=Ui.column(this);
+                            int localCount=0;
+                            try{JSONArray arr=engine.snapshot().getJSONArray("entries");for(int i=0;i<arr.length();i++)if(!arr.getJSONObject(i).optBoolean("deleted",false)&&!arr.getJSONObject(i).optBoolean("purged",false))localCount++;}catch(Exception ignored){}
+                            cb.addView(Ui.text(this,"Your cloud account already has a vault from another device, and this phone has a different local vault ("+localCount+" logins).\n\nChoose which vault should be used on all devices. Your old local vault is always backed up first.",13,Ui.MUTED,false));
+                            TextView cStatus=Ui.text(this,"Ready.",12,Ui.MUTED,false);
+                            cb.addView(cStatus);
+                            AlertDialog cd=dialog("Choose which vault to keep",cb);
+                            boolean[] resolved={false};
+                            cd.setOnDismissListener(cx->{dialogs.remove(cd);if(!resolved[0]&&pendingRemote!=null)for(byte[] s:pendingRemote)Arrays.fill(s,(byte)0);});
+                            // 0 = Use cloud vault (replace this phone), 1 = Use cloud vault & merge local, 2 = Keep THIS phone (replace cloud)
+                            for(int mode=0;mode<3;mode++){
+                                final int chosenMode=mode;
+                                String label=mode==0?"Use cloud vault (replace this phone)":mode==1?"Use cloud vault & merge local logins":"Keep THIS phone's vault (replace cloud)";
+                                cb.addView(Ui.button(this,label,mode==0,()->{
+                                    String[] doneMsg={"Synced! All devices now share the exact same vault."};
+                                    cloudTask(cStatus,()->{
+                                        try{
+                                            if(!active||stamp!=epoch||!engine.isOpen())throw new IOException("Cloud operation cancelled.");
+                                            String targetVaultId=finalVaultId[0];
+                                            if(chosenMode==2){
+                                                engine.rotateVaultIdentity(masterPass);
+                                                targetVaultId=engine.snapshot().getString("vaultId");
+                                                finalVaultId[0]=targetVaultId;
+                                                client.deleteVaultSlot(slotHolder[0],signedIn);
+                                                doneMsg[0]="Cloud vault replaced with this phone's vault!";
+                                            }else{
+                                                boolean mergeLocal=(chosenMode==1);
+                                                int imported=VaultEngine.switchToUnifiedCloudVault(Store.vault(MainActivity.this),engine,pendingRemote,masterPass,Store.device(MainActivity.this),mergeLocal);
+                                                engine.open(masterPass);Biometrics.disable(MainActivity.this);
+                                                doneMsg[0]=mergeLocal
+                                                    ?("Synced with cloud vault!"+(imported>0?" "+imported+" local login(s) merged.":"")+" Previous local vault backed up.")
+                                                    :"Replaced with cloud vault! Previous local vault backed up.";
+                                            }
+                                            JSONObject next=new JSONObject()
+                                                .put("version",1).put("ownerId",signedIn.owner).put("vaultId",targetVaultId)
+                                                .put("vaultSlot",slotHolder[0]).put("deviceSlot",UUID.randomUUID().toString())
+                                                .put("recoveryKey",keyHolder[0]).put("refreshToken",signedIn.refresh)
+                                                .put("email",address).put("lastSyncUtc","").put("autoSync",true);
+                                            try{store.writePending(null);store.save(next);client.sync(engine,next,store,signedIn);}
+                                            finally{CloudSettingsStore.clear(next);}
+                                        }finally{
+                                            resolved[0]=true;
+                                            if(pendingRemote!=null)for(byte[] s:pendingRemote)Arrays.fill(s,(byte)0);
+                                        }
+                                    },()->{
+                                        if(cd.isShowing())cd.dismiss();
+                                        if(md.isShowing())md.dismiss();
+                                        if(d.isShowing())d.dismiss();
+                                        showVault();
+                                        toast(doneMsg[0]);
+                                        if(!has2Fa[0])offer2FaSetup(signedIn,finalVaultId[0]);
+                                    });
+                                }));
+                            }
                         });
                     }));
                 }));

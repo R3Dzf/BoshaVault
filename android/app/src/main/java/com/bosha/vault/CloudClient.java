@@ -410,6 +410,11 @@ final class CloudClient implements AutoCloseable {
         byte[] response=request("DELETE","rest/v1/opaque_device_snapshots?vault_slot=eq."+vaultSlot+"&device_slot=eq."+deviceSlot,null,session.access,8192);
         Arrays.fill(response,(byte)0);
     }
+    void deleteVaultSlot(String vaultSlot,CloudAuth.Session session)throws Exception{
+        if(!VaultEngine.id(vaultSlot))throw new Exception("Invalid cloud vault identifier.");
+        byte[] response=request("DELETE","rest/v1/opaque_device_snapshots?vault_slot=eq."+vaultSlot,null,session.access,8192);
+        Arrays.fill(response,(byte)0);
+    }
     /** Ephemeral device pairing transport. Uses the signed-in account and server RLS;
      * only public keys and ciphertext ever pass through Supabase. */
     void pairingCreate(DevicePairing host,CloudAuth.Session signed)throws Exception{

@@ -185,6 +185,7 @@ internal static class CloudSyncDialog
                 }
 
                 int imported = 0;
+                bool replaceCloudWithLocal = false;
                 if (remoteVaultId == vaultId)
                 {
                     vault.MergeCloudSnapshots(innerSnapshots);
@@ -197,18 +198,37 @@ internal static class CloudSyncDialog
                     {
                         string? prompted = MainWindow.PromptMasterPassphrase(d,
                             "Unlock synced vault",
-                            "Enter your cloud vault's master passphrase to unify and merge your logins:");
+                            "Enter your vault master passphrase to continue:");
                         if (string.IsNullOrEmpty(prompted)) throw new OperationCanceledException();
                         targetPass = prompted;
                     }
-                    Status("Backing up local vault and merging your passwords…");
-                    var switched = await VaultSession.SwitchToUnifiedCloudVaultAsync(
-                        vaultPath, vault, innerSnapshots, targetPass, deviceId, importCurrentLogins: true);
-                    if (closed || !current()) { switched.Session.Dispose(); throw new OperationCanceledException(); }
-                    imported = switched.ImportedEntries;
-                    replaceSession(switched.Session);
-                    vault = switched.Session;
-                    vaultId = Guid.Parse(vault.Data.VaultId);
+                    int localCount = vault.Data.Entries.Count(e => !e.Deleted && !e.Purged);
+                    string choice = PromptVaultConflictChoice(d, localCount);
+                    if (choice == "cancel") throw new OperationCanceledException();
+                    if (choice == "keep_local")
+                    {
+                        Status("Replacing cloud vault with this PC's vault…");
+                        await vault.RotateVaultIdentityAsync(targetPass);
+                        EnsureCurrent();
+                        await transport.DeleteVaultSlotAsync(slot, cancellation.Token);
+                        EnsureCurrent();
+                        vaultId = Guid.Parse(vault.Data.VaultId);
+                        remoteVaultId = vaultId;
+                        replaceCloudWithLocal = true;
+                        changed();
+                    }
+                    else
+                    {
+                        bool mergeLocal = choice == "cloud_merge";
+                        Status(mergeLocal ? "Backing up local vault and merging your passwords…" : "Backing up local vault and switching to your cloud vault…");
+                        var switched = await VaultSession.SwitchToUnifiedCloudVaultAsync(
+                            vaultPath, vault, innerSnapshots, targetPass, deviceId, importCurrentLogins: mergeLocal);
+                        if (closed || !current()) { switched.Session.Dispose(); throw new OperationCanceledException(); }
+                        imported = switched.ImportedEntries;
+                        replaceSession(switched.Session);
+                        vault = switched.Session;
+                        vaultId = Guid.Parse(vault.Data.VaultId);
+                    }
                 }
 
                 profile?.Clear();
@@ -223,7 +243,9 @@ internal static class CloudSyncDialog
                 Connected();
                 Status("Syncing your unified vault…");
                 await RunImmediateSyncAsync(transport);
-                string extra = imported > 0 ? $" {imported} unique login(s) from this PC were merged automatically." : "";
+                string extra = replaceCloudWithLocal
+                    ? " Cloud vault was replaced with this PC's vault."
+                    : (imported > 0 ? $" {imported} unique login(s) from this PC were merged automatically." : " Previous local vault was backed up automatically.");
                 Status($"Synced! All your devices now share the exact same vault.{extra}");
                 await Offer2FaSetupIfMissing(signedIn, has2Fa);
             }
@@ -233,6 +255,17 @@ internal static class CloudSyncDialog
                 foreach (byte[] inner in innerSnapshots) CryptographicOperations.ZeroMemory(inner);
                 foreach (var row in rows) CryptographicOperations.ZeroMemory(row.Blob);
             }
+        }
+        static string PromptVaultConflictChoice(Window owner, int localCount)
+        {
+            string selected = "cancel";
+            var choice = new FormDialog(owner, "Choose which vault to keep", 500);
+            choice.Label($"Your cloud account already has a synced vault from another device, and this PC has a different local vault ({localCount} logins).\n\nChoose which vault should be used on all devices. Your old local vault is always backed up first.");
+            choice.Action("Use cloud vault (replace this PC)", () => { selected = "cloud_replace"; choice.Close(); }, true, true);
+            choice.Action("Use cloud vault & merge local logins", () => { selected = "cloud_merge"; choice.Close(); }, false, true);
+            choice.Action("Keep THIS PC's vault (replace cloud)", () => { selected = "keep_local"; choice.Close(); }, false, true);
+            choice.ShowDialog();
+            return selected;
         }
         void Connected()
         {

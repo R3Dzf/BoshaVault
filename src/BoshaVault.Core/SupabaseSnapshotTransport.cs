@@ -376,4 +376,15 @@ public sealed class SupabaseSnapshotTransport(HttpClient http, Uri projectUrl,
         if (!res.IsSuccessStatusCode)
             throw new VaultException("Old cloud snapshot could not be removed.");
     }
+
+    public async Task DeleteVaultSlotAsync(Guid vaultSlot, CancellationToken ct = default)
+    {
+        if (vaultSlot == Guid.Empty)
+            throw new VaultException("Invalid cloud vault identifier.");
+        string uri = "rest/v1/opaque_device_snapshots?vault_slot=eq." + Uri.EscapeDataString(vaultSlot.ToString("D"));
+        using var req = await MakeRequest(HttpMethod.Delete, uri, ct);
+        using var res = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (!res.IsSuccessStatusCode)
+            throw new VaultException("Previous cloud snapshots could not be cleared.");
+    }
 }

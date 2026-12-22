@@ -837,7 +837,60 @@ public partial class MainWindow : Window
         d.Label("Keep an encrypted backup on another trusted drive. Export and restore never send your vault to a server.");
         d.Action("Export encrypted backup", () => { d.Close(); Export(); }, true, true);
         d.Action("Import / merge encrypted backup", () => { d.Close(); ImportMerge(); }, false, true);
+        d.Action("Recover automatic local backup", () => { d.Close(); RecoverAutomaticBackup(); }, false, true);
         d.Label("Import verifies the encrypted vault; any conflicting records are preserved. Your local vault is never silently replaced.");
+        d.ShowDialog();
+    }
+
+    private void RecoverAutomaticBackup()
+    {
+        if (session == null) return;
+        var backups = VaultSession.ListAutomaticBackups(vaultPath);
+        var d = new FormDialog(this, "Recover automatic backup", 520);
+        if (backups.Count == 0)
+        {
+            d.Label("No automatic backups were found on this PC yet. Lockvyn automatically saves a local backup before switching or restoring vaults.");
+            d.ShowDialog();
+            return;
+        }
+        d.Label("Choose a saved automatic backup from this PC. Your current vault will also be backed up before restoring.");
+        var picker = new ComboBox { Margin = new Thickness(0, 6, 0, 10), MinWidth = 360 };
+        foreach (var f in backups)
+        {
+            string kind = f.Name.EndsWith(".previous", StringComparison.OrdinalIgnoreCase) ? "Before last sync"
+                : f.Name.Contains(".before-switch-", StringComparison.OrdinalIgnoreCase) ? "Before vault switch"
+                : "Before restore";
+            picker.Items.Add($"{kind} · {f.LastWriteTime:yyyy-MM-dd HH:mm} ({f.Name})");
+        }
+        picker.SelectedIndex = 0;
+        d.Body.Children.Add(picker);
+        var pass = d.Secret("Vault master passphrase");
+        var status = new TextBlock { Text = "Ready.", Margin = new Thickness(0, 6, 0, 8), TextWrapping = TextWrapping.Wrap, Foreground = Brushes.DimGray };
+        d.Body.Children.Add(status);
+        d.Action("Restore backup on this PC (disconnect cloud)", async () =>
+        {
+            if (session == null || picker.SelectedIndex < 0) return;
+            string master = pass.Password;
+            if (string.IsNullOrEmpty(master)) { status.Text = "Enter your vault master passphrase."; return; }
+            pass.Clear();
+            FileInfo chosen = backups[picker.SelectedIndex];
+            try
+            {
+                status.Text = "Verifying and restoring backup…";
+                var restored = await VaultSession.RestoreFromBackupFileAsync(vaultPath, session, chosen.FullName, master, deviceId, freshVaultId: false);
+                session.Dispose();
+                session = restored.Session;
+                new CloudProfileStore(root).Forget();
+                cachedCloudSession = null;
+                Refresh();
+                SetStatus($"Restored {restored.ActiveLogins} logins from automatic backup (cloud disconnected).");
+                d.Close();
+            }
+            catch (Exception ex) when (ex is VaultException or IOException)
+            {
+                status.Text = ex.Message;
+            }
+        }, true, true);
         d.ShowDialog();
     }
 

@@ -170,6 +170,27 @@ public static class CloudAccountTests
             await a.VerifyPasswordAsync("synthetic long cloud master passphrase");
             await Reject(() => a.VerifyPasswordAsync("wrong master passphrase 123456"),
                 "VerifyPasswordAsync rejects an incorrect local master passphrase");
+
+            // Automatic backup discovery, restoration, and fresh vaultId rotation (prevents stale devices overwriting restored vault).
+            var autoBackups = VaultSession.ListAutomaticBackups(splitPath);
+            Check(autoBackups.Count >= 1 && autoBackups.Any(f => f.FullName == switched.BackupPath),
+                "ListAutomaticBackups discovers saved pre-switch encrypted backups");
+            using (var reopenedSplit = await VaultSession.Open(splitPath, "synthetic long cloud master passphrase", splitDevice))
+            {
+                string beforeRotateId = reopenedSplit.Data.VaultId;
+                var restored = await VaultSession.RestoreFromBackupFileAsync(
+                    splitPath, reopenedSplit, switched.BackupPath, "separate split local master passphrase", splitDevice, freshVaultId: true);
+                try
+                {
+                    Check(restored.ActiveLogins == 2 && restored.Session.Data.Entries.Any(x => x.Title == "only on split pc"),
+                        "RestoreFromBackupFileAsync recovers exact original entries from automatic pre-switch backup");
+                    Check(restored.Session.Data.VaultId != beforeRotateId && restored.Session.Data.VaultId != a.Data.VaultId,
+                        "RestoreFromBackupFileAsync with freshVaultId isolates restored vault from stale devices");
+                    Check(File.Exists(restored.SafetyBackupPath),
+                        "RestoreFromBackupFileAsync saves a safety backup of the previous active vault");
+                }
+                finally { restored.Session.Dispose(); }
+            }
         }
         finally{Directory.Delete(folder,true);profile.Clear();}
         Console.WriteLine($"RESULT: {passed} cloud account/pairing/atomic merge checks passed.");
