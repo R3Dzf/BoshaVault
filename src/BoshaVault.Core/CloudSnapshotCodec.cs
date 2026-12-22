@@ -23,6 +23,46 @@ public static class CloudSnapshotCodec
         finally { CryptographicOperations.ZeroMemory(bytes); }
     }
 
+    /// <summary>
+    /// Deterministic single canonical cloud vault slot per cloud account so every PC and phone
+    /// signed into the same account automatically targets the exact same cloud vault.
+    /// </summary>
+    public static Guid AccountVaultSlot(Guid ownerId)
+    {
+        if (ownerId == Guid.Empty) throw new VaultException("Invalid cloud account identifier.");
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes("BoshaVault.AccountSlot.v2|" + ownerId.ToString("D").ToLowerInvariant()));
+        byte[] uuid = hash[..16];
+        uuid[6] = (byte)((uuid[6] & 0x0F) | 0x50);
+        uuid[8] = (byte)((uuid[8] & 0x3F) | 0x80);
+        string hex = Convert.ToHexString(uuid).ToLowerInvariant();
+        return Guid.ParseExact($"{hex[..8]}-{hex[8..12]}-{hex[12..16]}-{hex[16..20]}-{hex[20..]}", "D");
+    }
+
+    /// <summary>
+    /// Derives the account's outer cloud encryption key locally via Argon2id from the user's
+    /// vault master passphrase and account owner ID. Never sends the passphrase or key to the cloud.
+    /// </summary>
+    public static async Task<string> DeriveAccountRecoveryKeyAsync(Guid ownerId, string masterPassphrase)
+    {
+        if (ownerId == Guid.Empty) throw new VaultException("Invalid cloud account identifier.");
+        if (string.IsNullOrEmpty(masterPassphrase)) throw new VaultException("Enter your vault master passphrase.");
+        byte[] saltHash = SHA256.HashData(Encoding.UTF8.GetBytes("BoshaVault.CloudOuterKey.v2|" + ownerId.ToString("D").ToLowerInvariant()));
+        byte[] salt16 = saltHash[..16];
+        byte[] key = [];
+        try
+        {
+            var header = new KdfHeader { Salt = Convert.ToBase64String(salt16) };
+            key = await VaultCodec.DeriveKey(masterPassphrase, header).ConfigureAwait(false);
+            return Convert.ToBase64String(key).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(saltHash);
+            CryptographicOperations.ZeroMemory(salt16);
+            CryptographicOperations.ZeroMemory(key);
+        }
+    }
+
     public static byte[] ParseRecoveryKey(string code)
     {
         if (code == null || code.Length != 43 || code.Any(c =>

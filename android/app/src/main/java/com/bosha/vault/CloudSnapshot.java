@@ -11,6 +11,31 @@ import org.json.JSONObject;
 public final class CloudSnapshot {
     public static final int MAX_INNER=2000000;
     public static String newKey(){byte[] key=new byte[32];new SecureRandom().nextBytes(key);try{return Base64.getUrlEncoder().withoutPadding().encodeToString(key);}finally{Arrays.fill(key,(byte)0);}}
+    /** Deterministic canonical cloud vault slot per cloud account, matching CloudSnapshotCodec.AccountVaultSlot. */
+    public static String accountVaultSlot(String ownerId)throws Exception{
+        if(ownerId==null||!VaultEngine.id(ownerId)||UUID.fromString(ownerId).equals(new UUID(0,0)))throw new Exception("Invalid cloud account identifier.");
+        byte[] hash=VaultEngine.sha(("BoshaVault.AccountSlot.v2|"+ownerId.toLowerCase(Locale.ROOT)).getBytes(StandardCharsets.UTF_8));
+        byte[] uuid=Arrays.copyOf(hash,16);
+        uuid[6]=(byte)((uuid[6]&0x0F)|0x50);
+        uuid[8]=(byte)((uuid[8]&0x3F)|0x80);
+        String hex=VaultEngine.hex(uuid);
+        return hex.substring(0,8)+"-"+hex.substring(8,12)+"-"+hex.substring(12,16)+"-"+hex.substring(16,20)+"-"+hex.substring(20);
+    }
+    /** Derives the account's outer cloud key locally via Argon2id from the master passphrase and ownerId. */
+    public static String deriveAccountRecoveryKey(String ownerId,String masterPassphrase)throws Exception{
+        if(ownerId==null||!VaultEngine.id(ownerId)||UUID.fromString(ownerId).equals(new UUID(0,0)))throw new Exception("Invalid cloud account identifier.");
+        if(masterPassphrase==null||masterPassphrase.isEmpty())throw new Exception("Enter your vault master passphrase.");
+        byte[] saltHash=VaultEngine.sha(("BoshaVault.CloudOuterKey.v2|"+ownerId.toLowerCase(Locale.ROOT)).getBytes(StandardCharsets.UTF_8));
+        byte[] salt16=Arrays.copyOf(saltHash,16);
+        byte[] key=null;
+        try{
+            key=VaultEngine.derive(masterPassphrase,new JSONObject().put("salt",VaultEngine.b64(salt16)));
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(key);
+        }finally{
+            Arrays.fill(saltHash,(byte)0);Arrays.fill(salt16,(byte)0);
+            if(key!=null)Arrays.fill(key,(byte)0);
+        }
+    }
     public static byte[] parseKey(String code)throws Exception{
         if(code==null||!code.matches("[A-Za-z0-9_-]{43}"))throw new Exception("Invalid cloud recovery key.");
         byte[] key=Base64.getUrlDecoder().decode(code);if(key.length!=32)throw new Exception("Invalid cloud recovery key.");return key;

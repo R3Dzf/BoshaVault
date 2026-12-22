@@ -136,7 +136,8 @@ public final class UiSmoke extends Instrumentation {
                     AlertDialog connectedCloud=currentDialog();
                     View decor=connectedCloud.getWindow().getDecorView();
                     check(find(decor,Button.class,"Sync now")!=null,"connected cloud screen renders Sync now without crashing");
-                    check(find(decor,Button.class,"Unify with another device's vault")!=null,"connected cloud screen renders Unify button");
+                    check(find(decor,Button.class,"Two-factor authentication (2FA)")!=null,"connected cloud screen renders 2FA button");
+                    check(find(decor,Button.class,"Sign out")!=null,"connected cloud screen renders Sign out button");
                     connectedCloud.dismiss();
                 });waitForIdleSync();
             }finally{storeForget.invoke(cloudStore);}

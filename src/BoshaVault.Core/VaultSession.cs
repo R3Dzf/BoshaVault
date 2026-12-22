@@ -200,6 +200,26 @@ public sealed class VaultSession : IDisposable
         finally { CryptographicOperations.ZeroMemory(kek); if (remoteKey != null) CryptographicOperations.ZeroMemory(remoteKey); }
     }
 
+    public async Task VerifyPasswordAsync(string password)
+    {
+        EnsureOpen();
+        if (string.IsNullOrEmpty(password)) throw new VaultException("Enter your vault master passphrase.");
+        byte[] kek = await VaultCodec.DeriveKey(password, envelope.Kdf).ConfigureAwait(false);
+        byte[]? checkedKey = null;
+        try
+        {
+            EnsureOpen();
+            checkedKey = VaultCodec.Decrypt(kek, envelope.Wrap, VaultCodec.WrapAad(envelope));
+            if (!CryptographicOperations.FixedTimeEquals(key!, checkedKey))
+                throw new VaultException("Incorrect vault master passphrase.");
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(kek);
+            if (checkedKey != null) CryptographicOperations.ZeroMemory(checkedKey);
+        }
+    }
+
     public async Task ChangePassword(string current, string next)
     {
         EnsureOpen(); VaultCodec.ValidateNewPassword(next);

@@ -22,9 +22,12 @@ final class CloudClient implements AutoCloseable {
     volatile int lastAccountVaultSlotCount=1;
     final CloudAuth auth;
     CloudClient(Guard guard){this(guard,"unknown");}
-    CloudClient(Guard guard,String appVersion){this.guard=guard;this.appVersion=appVersion==null||appVersion.isBlank()?"unknown":appVersion;auth=new CloudAuth((method,path,body,access)->request(method,path,body,access,method.equals("POST")&&path.equals("auth/v1/factors")?524288:65536));}
+    CloudClient(Guard guard,String appVersion){this.guard=guard;this.appVersion=appVersion==null||appVersion.trim().isEmpty()?"unknown":appVersion;auth=new CloudAuth((method,path,body,access)->request(method,path,body,access,method.equals("POST")&&path.equals("auth/v1/factors")?524288:65536));}
     private void check()throws Exception{if(persistingRefresh)return;if(cancelled)throw new IOException("Cloud operation cancelled.");guard.check();}
     private byte[] request(String method,String path,JSONObject body,String access,int limit)throws Exception{
+        return request(method,path,body,access,limit,false);
+    }
+    private byte[] request(String method,String path,JSONObject body,String access,int limit,boolean allowNotFound)throws Exception{
         check();HttpsURLConnection conn=(HttpsURLConnection)new URL(URL+path).openConnection();connection=conn;
         conn.setInstanceFollowRedirects(false);conn.setConnectTimeout(15000);conn.setReadTimeout(30000);
         try{conn.setRequestMethod(method);}
@@ -44,12 +47,23 @@ final class CloudClient implements AutoCloseable {
                 payload=body.toString().getBytes(StandardCharsets.UTF_8);conn.setFixedLengthStreamingMode(payload.length);
                 try(OutputStream out=conn.getOutputStream()){out.write(payload);}
             }
-            int status=conn.getResponseCode();check();if(status<200||status>=300){String code=errorCode(conn);throw new Exception(CloudAuth.error(status,path,code));}
+            int status=conn.getResponseCode();check();
+            if(allowNotFound&&status==404)return null;
+            if(status<200||status>=300){String code=errorCode(conn);throw new Exception(CloudAuth.error(status,path,code));}
             if(conn.getContentLengthLong()>limit)throw new Exception("Cloud response exceeds its size limit.");
             try(InputStream in=conn.getInputStream();ByteArrayOutputStream out=new ByteArrayOutputStream()){
                 byte[] chunk=new byte[8192];int read;try{while((read=in.read(chunk))!=-1){check();if(out.size()+read>limit)throw new Exception("Cloud response exceeds its size limit.");out.write(chunk,0,read);}return out.toByteArray();}finally{Arrays.fill(chunk,(byte)0);}
             }
         }finally{if(payload!=null)Arrays.fill(payload,(byte)0);conn.disconnect();connection=null;}
+    }
+    private boolean isSyncSuspended(CloudAuth.Session session)throws Exception{
+        byte[] response=request("POST","rest/v1/rpc/lockvyn_cloud_sync_status",new JSONObject(),session.access,8192,true);
+        if(response==null)return false; // Optional Phase 05 RPC not deployed yet; allow sync.
+        try{
+            JSONObject syncStatus=StrictJson.object(new String(response,StandardCharsets.UTF_8));
+            if(!(syncStatus.opt("suspended") instanceof Boolean))throw new Exception("Cloud returned invalid sync status.");
+            return syncStatus.getBoolean("suspended");
+        }finally{Arrays.fill(response,(byte)0);}
     }
     /** Fallback HTTP/1.1 PATCH over verified system TLS if a runtime's HttpURLConnection rejects PATCH. */
     private byte[] patchOverTls(String path,JSONObject body,String access,int limit)throws Exception{
@@ -213,12 +227,7 @@ final class CloudClient implements AutoCloseable {
             List<byte[]> snapshots=new ArrayList<>();int conflicts=0;boolean changed=false;long transferBytes=0;
             if(profile.optBoolean("analyticsConsent",false)){try{recordAnalyticsEvent(session,"app_active",null,null);}catch(Exception ignored){}}
             try{
-                response=request("POST","rest/v1/rpc/lockvyn_cloud_sync_status",new JSONObject(),session.access,8192);
-                JSONObject syncStatus=StrictJson.object(new String(response,StandardCharsets.UTF_8));
-                if(!(syncStatus.opt("suspended") instanceof Boolean))throw new Exception("Cloud returned invalid sync status.");
-                boolean syncSuspended=syncStatus.getBoolean("suspended");
-                Arrays.fill(response,(byte)0);response=null;
-                if(syncSuspended)throw new Exception("Cloud sync is paused. Offline vault data and encrypted cloud snapshots are preserved.");
+                if(isSyncSuspended(session))throw new Exception("Cloud sync is paused. Offline vault data and encrypted cloud snapshots are preserved.");
                 local=engine!=null&&engine.isOpen()?engine.export():VaultEngine.read(vault);
                 JSONObject env=VaultEngine.parse(local);if(!env.getString("vaultId").equals(profile.getString("vaultId")))throw new Exception("Cloud settings do not match this vault.");
                 long epoch=env.getLong("keyEpoch");if(profile.optLong("keyEpoch",0)==0)profile.put("keyEpoch",epoch);
@@ -338,18 +347,21 @@ final class CloudClient implements AutoCloseable {
     }
     private static String stamp(SortedMap<String,String> rows)throws Exception{StringBuilder joined=new StringBuilder();for(Map.Entry<String,String> row:rows.entrySet()){if(joined.length()>0)joined.append('\n');joined.append(row.getKey()).append(':').append(row.getValue());}return hex(VaultEngine.sha(joined.toString().getBytes(StandardCharsets.UTF_8)));}
     List<byte[]> firstSnapshots(JSONObject pairing,CloudAuth.Session session)throws Exception{
-        String slot=pairing.getString("vaultSlot"),expectedVaultId=pairing.getString("vaultId");
-        byte[] key=CloudSnapshot.parseKey(pairing.getString("recoveryKey")),response=null;
+        List<byte[]> snapshots=fetchVaultSnapshots(pairing.getString("vaultSlot"),pairing.getString("recoveryKey"),pairing.getString("vaultId"),session);
+        if(snapshots.isEmpty())throw new Exception("No cloud backup yet. Sync the first device before joining.");
+        return snapshots;
+    }
+    /** Downloads and outer-authenticates all encrypted snapshots in a cloud vault slot (empty list if none exist yet). */
+    List<byte[]> fetchVaultSnapshots(String slot,String recoveryKey,String expectedVaultId,CloudAuth.Session session)throws Exception{
+        byte[] key=CloudSnapshot.parseKey(recoveryKey),response=null;
         List<byte[]> snapshots=new ArrayList<>();
         try{
-            response=request("POST","rest/v1/rpc/lockvyn_cloud_sync_status",new JSONObject(),session.access,8192);
-            JSONObject syncStatus=StrictJson.object(new String(response,StandardCharsets.UTF_8));
-            if(!(syncStatus.opt("suspended") instanceof Boolean))throw new Exception("Cloud returned invalid sync status.");
-            boolean syncSuspended=syncStatus.getBoolean("suspended");Arrays.fill(response,(byte)0);response=null;
-            if(syncSuspended)throw new Exception("Cloud sync is paused. Offline vault data and encrypted cloud snapshots are preserved.");
+            if(isSyncSuspended(session))throw new Exception("Cloud sync is paused. Offline vault data and encrypted cloud snapshots are preserved.");
             response=request("GET","rest/v1/opaque_device_snapshots?select=device_slot,ciphertext_base64,ciphertext_sha256&vault_slot=eq."+slot+"&order=updated_at.desc&limit=64",null,session.access,16000000);
-            JSONArray rows=StrictJson.array(new String(response,StandardCharsets.UTF_8));if(rows.length()==0)throw new Exception("No cloud backup yet. Sync the first device before joining.");
+            JSONArray rows=StrictJson.array(new String(response,StandardCharsets.UTF_8));
+            if(rows.length()==0)return snapshots;
             if(rows.length()>64)throw new Exception("Too many cloud devices.");
+            String resolvedVaultId=expectedVaultId;
             Long expectedEpoch=null;
             for(int i=0;i<rows.length();i++){
                 JSONObject row=rows.getJSONObject(i);String id=row.getString("device_slot"),hash=row.getString("ciphertext_sha256"),encoded=row.getString("ciphertext_base64");
@@ -357,13 +369,17 @@ final class CloudClient implements AutoCloseable {
                 byte[] blob=Base64.getDecoder().decode(encoded);
                 try{
                     if(blob.length>CloudSnapshot.MAX_INNER+29||!hex(VaultEngine.sha(blob)).equals(hash))throw new Exception("Cloud backup checksum failed.");
-                    byte[] inner=CloudSnapshot.open(blob,key,slot,id);
+                    byte[] inner;
+                    try{inner=CloudSnapshot.open(blob,key,slot,id);}
+                    catch(Exception authErr){throw new Exception("Incorrect vault master passphrase for this cloud account. Check your master passphrase and try again.");}
                     snapshots.add(inner);
                     JSONObject env=VaultEngine.parse(inner);
-                    if(!env.getString("vaultId").equals(expectedVaultId))throw new Exception("Cloud vault identity does not match the pairing code.");
+                    String rowVaultId=env.getString("vaultId");
+                    if(resolvedVaultId==null)resolvedVaultId=rowVaultId;
+                    else if(!rowVaultId.equals(resolvedVaultId))throw new Exception("Cloud vault identity mismatch. Check your devices before syncing.");
                     long rowEpoch=env.getLong("keyEpoch");
                     if(expectedEpoch==null)expectedEpoch=rowEpoch;
-                    else if(expectedEpoch!=rowEpoch)throw new Exception("Cloud snapshots have mismatched key epochs. Reconcile your devices before joining.");
+                    else if(expectedEpoch!=rowEpoch)throw new Exception("Cloud snapshots have mismatched key epochs. Sync your other devices first.");
                 }finally{Arrays.fill(blob,(byte)0);}
             }
             return snapshots;

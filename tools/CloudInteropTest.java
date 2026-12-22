@@ -24,11 +24,22 @@ public final class CloudInteropTest {
             Path a=folder.resolve("cloud-a.boshavault"),b=folder.resolve("cloud-b.boshavault");Files.copy(folder.resolve("dotnet.boshavault"),a,StandardCopyOption.REPLACE_EXISTING);Files.copy(a,b,StandardCopyOption.REPLACE_EXISTING);
             try(VaultEngine va=new VaultEngine(a.toFile(),UUID.randomUUID().toString());VaultEngine vb=new VaultEngine(b.toFile(),UUID.randomUUID().toString())){
                 va.open("correct horse battery staple café 🔑");vb.open("correct horse battery staple café 🔑");vb.upsert(VaultEngine.blank().put("title","Synthetic cloud edit").put("password","OnlySyntheticSecret-345!"));
+                va.verifyPassword("correct horse battery staple café 🔑");
+                reject(()->va.verifyPassword("wrong passphrase 123456"),"Java verifyPassword rejects incorrect master passphrase");
                 byte[] before=va.export();reject(()->va.mergeCloud(Arrays.asList(vb.export(),new byte[200])),"Java cloud merge rejects invalid later snapshot");
                 check(Arrays.equals(before,va.export()),"Java invalid cloud batch preserves local file exactly");
                 va.mergeCloud(Collections.singletonList(vb.export()));check(va.snapshot().getJSONArray("entries").length()==2,"Java validated cloud batch applies remote edit");
                 byte[] merged=va.export();va.mergeCloud(Collections.singletonList(vb.export()));
                 check(Arrays.equals(merged,va.export()),"Repeated cloud metadata does not rewrite the encrypted Android vault");
+            }
+            Path derivedFixture=folder.resolve("account-derivation.json");
+            if(Files.exists(derivedFixture)){
+                JSONObject derived=new JSONObject(Files.readString(derivedFixture));
+                String owner=derived.getString("ownerId"),pass=derived.getString("passphrase");
+                check(CloudSnapshot.accountVaultSlot(owner).equals(derived.getString("accountVaultSlot")),
+                    ".NET and Java derive identical deterministic AccountVaultSlot UUID");
+                check(CloudSnapshot.deriveAccountRecoveryKey(owner,pass).equals(derived.getString("accountRecoveryKey")),
+                    ".NET and Java derive bit-for-bit identical Argon2id AccountRecoveryKey");
             }
             System.out.println("RESULT: "+passed+" Java cloud crypto/pairing/atomic merge checks passed.");
         }finally{Arrays.fill(key,(byte)0);}

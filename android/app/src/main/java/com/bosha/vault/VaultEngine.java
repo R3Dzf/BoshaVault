@@ -165,6 +165,12 @@ public final class VaultEngine implements AutoCloseable {
     public synchronized boolean trusted(String pkg,String cert,boolean browser)throws Exception{ensure();JSONArray a=data.getJSONArray("trustedApps");for(int i=0;i<a.length();i++){JSONObject x=a.getJSONObject(i);if(x.getString("package").equals(pkg)&&x.getString("certificate").equals(cert)&&x.getBoolean("browser")==browser)return true;}return false;}
     public synchronized boolean linked(String pkg,String cert,String entryId)throws Exception{ensure();JSONArray a=data.getJSONArray("trustedApps");for(int i=0;i<a.length();i++){JSONObject x=a.getJSONObject(i);if(x.getString("package").equals(pkg)&&x.getString("certificate").equals(cert)&&!x.getBoolean("browser")){JSONArray ids=x.getJSONArray("entryIds");for(int j=0;j<ids.length();j++)if(ids.getString(j).equals(entryId))return true;}}return false;}
     public synchronized byte[] export()throws Exception{ensure();byte[] bytes=read(path);if(!MessageDigest.isEqual(hash,sha(bytes)))throw new Exception("The vault changed outside this session. Reopen it.");return bytes;}
+    public synchronized void verifyPassword(String password)throws Exception{
+        ensure();if(password==null||password.isEmpty())throw new Exception("Enter your vault master passphrase.");
+        byte[] kek=derive(password,envelope.getJSONObject("kdf")),check=null;
+        try{check=decrypt(kek,envelope.getJSONObject("wrap"),wrapAad(envelope));if(!MessageDigest.isEqual(check,key))throw new Exception("Incorrect vault master passphrase.");}
+        finally{Arrays.fill(kek,(byte)0);if(check!=null)Arrays.fill(check,(byte)0);}
+    }
     public synchronized void changePassword(String current,String next)throws Exception{
         ensure();newPassword(next);byte[] kek=derive(current,envelope.getJSONObject("kdf")),check=null;
         try{check=decrypt(kek,envelope.getJSONObject("wrap"),wrapAad(envelope));if(!MessageDigest.isEqual(check,key))throw new Exception("Incorrect current passphrase.");}finally{Arrays.fill(kek,(byte)0);if(check!=null)Arrays.fill(check,(byte)0);}
