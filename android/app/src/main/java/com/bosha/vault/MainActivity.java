@@ -503,7 +503,6 @@ public final class MainActivity extends Activity {
                     })))
                     .show();
             });
-            b.addView(analytics);
             b.addView(Ui.button(this,"Refresh privacy choice",false,()->cloudRefresh(client,profile,store,status,signedIn->cloudTask(status,()->{
                 boolean enabled=client.analyticsConsent(signedIn);
                 synchronized(CloudClient.GATE){

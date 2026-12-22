@@ -115,8 +115,33 @@ public final class UiSmoke extends Instrumentation {
             tap(confirmation[0]);sendStringSync("123456");waitForIdleSync();main(()->{check(confirmation[0].getText().toString().equals("123456"),"email confirmation accepts numeric keyboard input");dialog[0].dismiss();});
             // Dialog dispatches OnDismiss through its Handler; inspect cleanup after that callback.
             waitForIdleSync();main(()->check(confirmation[0].getText().length()==0,"email code cleared on dismissal"));
+            // Verify connected cloud() screen renders without duplicate-parent crashes (no network requests; autoSync=false).
+            ClassLoader loader=activity.getClassLoader();
+            Class<?> storeType=loader.loadClass("com.bosha.vault.CloudSettingsStore"),snapType=loader.loadClass("com.bosha.vault.CloudSnapshot");
+            Constructor<?> storeCtor=storeType.getDeclaredConstructor(Context.class);storeCtor.setAccessible(true);
+            Object cloudStore=storeCtor.newInstance(activity);
+            Method storeSave=storeType.getDeclaredMethod("save",JSONObject.class);storeSave.setAccessible(true);
+            Method storeForget=storeType.getDeclaredMethod("forget");storeForget.setAccessible(true);
+            Method newKey=snapType.getDeclaredMethod("newKey");newKey.setAccessible(true);
+            JSONObject syntheticProfile=new JSONObject()
+                .put("version",1).put("ownerId",UUID.randomUUID().toString())
+                .put("vaultId",data.getString("vaultId")).put("vaultSlot",UUID.randomUUID().toString())
+                .put("deviceSlot",UUID.randomUUID().toString()).put("recoveryKey",(String)newKey.invoke(null))
+                .put("refreshToken","synthetic-refresh-token-only").put("email","demo@example.invalid")
+                .put("lastSyncUtc","").put("autoSync",false);
+            try{
+                storeSave.invoke(cloudStore,syntheticProfile);
+                main(()->{
+                    invoke("cloud");
+                    AlertDialog connectedCloud=currentDialog();
+                    View decor=connectedCloud.getWindow().getDecorView();
+                    check(find(decor,Button.class,"Sync now")!=null,"connected cloud screen renders Sync now without crashing");
+                    check(find(decor,Button.class,"Unify with another device's vault")!=null,"connected cloud screen renders Unify button");
+                    connectedCloud.dismiss();
+                });waitForIdleSync();
+            }finally{storeForget.invoke(cloudStore);}
             // Render MFA screens with fake models and no CloudClient. No request action is pressed.
-            ClassLoader loader=activity.getClassLoader();Class<?> sessionType=loader.loadClass("com.bosha.vault.CloudAuth$Session"),factorType=loader.loadClass("com.bosha.vault.CloudAuth$Factor"),enrollmentType=loader.loadClass("com.bosha.vault.CloudAuth$Enrollment");
+            Class<?> sessionType=loader.loadClass("com.bosha.vault.CloudAuth$Session"),factorType=loader.loadClass("com.bosha.vault.CloudAuth$Factor"),enrollmentType=loader.loadClass("com.bosha.vault.CloudAuth$Enrollment");
             String owner=UUID.randomUUID().toString();String jwt="eyJhbGciOiJIUzI1NiJ9."+android.util.Base64.encodeToString(new JSONObject().put("sub",owner).put("aal","aal1").toString().getBytes("UTF-8"),android.util.Base64.URL_SAFE|android.util.Base64.NO_PADDING|android.util.Base64.NO_WRAP)+".synthetic-signature";
             Constructor<?> sessionCtor=sessionType.getDeclaredConstructor(byte[].class);sessionCtor.setAccessible(true);Object session=sessionCtor.newInstance((Object)new JSONObject().put("user",new JSONObject().put("id",owner)).put("access_token",jwt).put("refresh_token","synthetic-refresh-token").toString().getBytes("UTF-8"));
             Constructor<?> factorCtor=factorType.getDeclaredConstructor(JSONObject.class);factorCtor.setAccessible(true);Object factor=factorCtor.newInstance(new JSONObject().put("id",UUID.randomUUID().toString()).put("factor_type","totp").put("status","verified").put("friendly_name","Synthetic authenticator"));
