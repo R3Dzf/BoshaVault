@@ -15,7 +15,7 @@ Keep your credentials organized, encrypted, and within reach — without making 
 [![MIT License](https://img.shields.io/badge/License-MIT-6558D9)](LICENSE)
 
 **[Download for Windows](https://github.com/R3Dzf/BoshaVault/releases/tag/windows-v1.23.1)** &nbsp;·&nbsp;
-**[Download for Android](https://github.com/R3Dzf/BoshaVault/releases/tag/android-v1.16.1)** &nbsp;·&nbsp;
+**[Download for Android](https://github.com/R3Dzf/BoshaVault/releases/tag/android-v1.16.2)** &nbsp;·&nbsp;
 **[Security](docs/SECURITY.md)**
 
 </div>
@@ -69,7 +69,7 @@ The **Calm Pro** interface focuses on what matters: your vault, connected device
 
 ### Android
 
-1. Open **[Download for Android](https://github.com/R3Dzf/BoshaVault/releases/tag/android-v1.16.1)** and choose `Lockvyn-Android.apk`, or check for updates within your existing installation.
+1. Open **[Download for Android](https://github.com/R3Dzf/BoshaVault/releases/tag/android-v1.16.2)** and choose `Lockvyn-Android.apk`, or check for updates within your existing installation.
 2. Install the signed APK **over the existing app** when updating; do not uninstall your vault.
 3. Create or unlock your vault, then use **Vault**, **Sync**, **Backup**, or **Settings**.
 4. Optional: enable Android Autofill and biometric unlock in Settings. The Autofill control updates its label from the real system setting and can disable Lockvyn as a provider.
