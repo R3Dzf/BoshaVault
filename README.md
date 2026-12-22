@@ -14,8 +14,8 @@ Keep your credentials organized, encrypted, and within reach — without making 
 ![Android](https://img.shields.io/badge/Android-9%2B-14866D)
 [![MIT License](https://img.shields.io/badge/License-MIT-6558D9)](LICENSE)
 
-**[Download for Windows](https://github.com/R3Dzf/BoshaVault/releases/tag/windows-v1.23.1)** &nbsp;·&nbsp;
-**[Download for Android](https://github.com/R3Dzf/BoshaVault/releases/tag/android-v1.16.2)** &nbsp;·&nbsp;
+**[Download for Windows](https://github.com/R3Dzf/BoshaVault/releases/tag/windows-v1.24.0)** &nbsp;·&nbsp;
+**[Download for Android](https://github.com/R3Dzf/BoshaVault/releases/tag/android-v1.17.0)** &nbsp;·&nbsp;
 **[Security](docs/SECURITY.md)**
 
 </div>
@@ -59,7 +59,7 @@ The **Calm Pro** interface focuses on what matters: your vault, connected device
 
 ### Windows
 
-1. Open **[Download for Windows](https://github.com/R3Dzf/BoshaVault/releases/tag/windows-v1.23.1)** and download `Lockvyn-win-Setup.exe`.
+1. Open **[Download for Windows](https://github.com/R3Dzf/BoshaVault/releases/tag/windows-v1.24.0)** and download `Lockvyn-win-Setup.exe`.
 2. Install and launch Lockvyn, then create a vault with a strong master passphrase.
 3. Add your first login. Use **Sync & Devices** only if you want cloud sync or device pairing.
 4. Future updates can be checked and applied inside the app. The updater shows the expected download size, including a smaller Delta package when available.
@@ -69,7 +69,7 @@ The **Calm Pro** interface focuses on what matters: your vault, connected device
 
 ### Android
 
-1. Open **[Download for Android](https://github.com/R3Dzf/BoshaVault/releases/tag/android-v1.16.2)** and choose `Lockvyn-Android.apk`, or check for updates within your existing installation.
+1. Open **[Download for Android](https://github.com/R3Dzf/BoshaVault/releases/tag/android-v1.17.0)** and choose `Lockvyn-Android.apk`, or check for updates within your existing installation.
 2. Install the signed APK **over the existing app** when updating; do not uninstall your vault.
 3. Create or unlock your vault, then use **Vault**, **Sync**, **Backup**, or **Settings**.
 4. Optional: enable Android Autofill and biometric unlock in Settings. The Autofill control updates its label from the real system setting and can disable Lockvyn as a provider.
