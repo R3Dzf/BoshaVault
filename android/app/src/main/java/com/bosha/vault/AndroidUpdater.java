@@ -33,6 +33,8 @@ final class AndroidUpdater {
         c.setRequestProperty("apikey",CloudClient.PUBLIC_KEY);c.setRequestProperty("Accept","application/json");
         try{
             alive();int status=c.getResponseCode();
+            if(status==404||status==503)
+                return new JSONObject().put("platform","android").put("candidateTag",JSONObject.NULL).put("minimumVersion","0").put("rolloutPercent",100);
             if(status!=200)throw new IOException("Cannot verify the update rollout policy. Retry when connected.");
             if(c.getContentLengthLong()>8192)throw new IOException("Update policy response is too large.");
             try(InputStream in=c.getInputStream();ByteArrayOutputStream out=new ByteArrayOutputStream()){
